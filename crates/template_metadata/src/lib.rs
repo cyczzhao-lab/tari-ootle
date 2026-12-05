@@ -18,4 +18,12 @@ mod metadata;
 pub use cargo_toml::{CargoTomlError, from_cargo_toml, from_cargo_toml_str};
 pub use commit_hash::{CommitHash, CommitHashError};
 pub use hash::{MetadataHash, MetadataHashError, MetadataHashWriter};
-pub use metadata::{FunctionDoc, SCHEMA_VERSION, TemplateMetadata, TemplateMetadataError};
+pub use metadata::{
+    FunctionDoc,
+    SCHEMA_VERSION,
+    TemplateMetadata,
+    TemplateMetadataError,
+    is_supported_metadata_url,
+    normalize_category,
+    normalize_tags,
+};

@@ -7,7 +7,12 @@ use cargo_toml::Manifest;
 use tari_template_lib_types::TemplateAddress;
 use url::Url;
 
-use crate::{CommitHash, CommitHashError, TemplateMetadata, metadata::SCHEMA_VERSION};
+use crate::{
+    CommitHash,
+    CommitHashError,
+    TemplateMetadata,
+    metadata::{SCHEMA_VERSION, is_supported_metadata_url, normalize_category, normalize_tags},
+};
 
 /// Parse template metadata from a Cargo.toml file.
 ///
@@ -47,7 +52,7 @@ fn from_manifest(manifest: &Manifest) -> Result<TemplateMetadata, CargoTomlError
     let repository = match package.repository.as_ref() {
         Some(r) => {
             let repo = r.get().map_err(|_| CargoTomlError::InheritedField("repository"))?;
-            Some(Url::parse(repo).map_err(|e| CargoTomlError::InvalidUrl("repository", e))?)
+            Some(parse_metadata_url("repository", repo)?)
         },
         None => None,
     };
@@ -71,9 +76,9 @@ fn from_manifest(manifest: &Manifest) -> Result<TemplateMetadata, CargoTomlError
         }
     };
 
-    let tags = parse_tags(tari_template.and_then(|t| t.get("tags")))?;
+    let tags = normalize_tags(parse_tags(tari_template.and_then(|t| t.get("tags")))?);
 
-    let category = get_str("category")?.map(String::from);
+    let category = normalize_category(get_str("category")?);
 
     let commit_hash = get_str("commit_hash")?
         .map(CommitHash::from_hex)
@@ -81,19 +86,16 @@ fn from_manifest(manifest: &Manifest) -> Result<TemplateMetadata, CargoTomlError
         .map_err(CargoTomlError::InvalidCommitHash)?;
 
     let documentation = get_str("documentation")?
-        .map(Url::parse)
-        .transpose()
-        .map_err(|e| CargoTomlError::InvalidUrl("documentation", e))?;
+        .map(|s| parse_metadata_url("documentation", s))
+        .transpose()?;
 
     let homepage = get_str("homepage")?
-        .map(Url::parse)
-        .transpose()
-        .map_err(|e| CargoTomlError::InvalidUrl("homepage", e))?;
+        .map(|s| parse_metadata_url("homepage", s))
+        .transpose()?;
 
     let logo_url = get_str("logo_url")?
-        .map(Url::parse)
-        .transpose()
-        .map_err(|e| CargoTomlError::InvalidUrl("logo_url", e))?;
+        .map(|s| parse_metadata_url("logo_url", s))
+        .transpose()?;
 
     let supersedes = get_str("supersedes")?
         .map(|s| TemplateAddress::from_hex(s.strip_prefix("template_").unwrap_or(s)))
@@ -119,6 +121,14 @@ fn from_manifest(manifest: &Manifest) -> Result<TemplateMetadata, CargoTomlError
         functions: Vec::new(),
         extra,
     })
+}
+
+fn parse_metadata_url(field: &'static str, raw: &str) -> Result<Url, CargoTomlError> {
+    let url = Url::parse(raw).map_err(|e| CargoTomlError::InvalidUrl(field, e))?;
+    if !is_supported_metadata_url(&url) {
+        return Err(CargoTomlError::InvalidFieldType(field, "http or https URL"));
+    }
+    Ok(url)
 }
 
 fn parse_tags(value: Option<&cargo_toml::Value>) -> Result<Vec<String>, CargoTomlError> {
@@ -345,5 +355,38 @@ license.workspace = true
     fn rejects_inherited_repository() {
         let result = parse_with_package_tail("repository.workspace = true\n");
         assert!(matches!(result, Err(CargoTomlError::InheritedField("repository"))));
+    }
+
+    #[test]
+    fn normalizes_tags_and_category_from_cargo_toml() {
+        let metadata =
+            parse_with_package_tail(
+                "[package.metadata.tari-template]\ntags = [\"  DeFi \", \"defi\", \"\", \"   \", \"NFT \"]\ncategory \
+                 = \"  Marketplace  \"\n",
+            )
+            .unwrap();
+        assert_eq!(metadata.tags, vec!["defi", "nft"]);
+        assert_eq!(metadata.category.as_deref(), Some("marketplace"));
+
+        let blank_category = parse_with_package_tail("[package.metadata.tari-template]\ncategory = \"   \"\n").unwrap();
+        assert_eq!(blank_category.category, None);
+    }
+
+    #[test]
+    fn rejects_non_http_url_schemes_in_cargo_toml() {
+        for bad_url in [
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "file:///etc/passwd",
+            "ftp://example.com/repo",
+        ] {
+            let repo_toml = format!("repository = \"{bad_url}\"\n");
+            assert!(parse_with_package_tail(&repo_toml).is_err(), "repository: {bad_url}");
+
+            for field in ["documentation", "homepage", "logo_url"] {
+                let tail = format!("[package.metadata.tari-template]\n{field} = \"{bad_url}\"\n");
+                assert!(parse_with_package_tail(&tail).is_err(), "{field}: {bad_url}");
+            }
+        }
     }
 }

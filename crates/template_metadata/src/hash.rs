@@ -10,6 +10,10 @@ use tari_template_lib_types::TemplateMetadataHash;
 
 /// Multihash function code for SHA-256 (IPFS CIDv1 default).
 const SHA2_256_CODE: u64 = 0x12;
+/// Multihash function code for SHA-512.
+const SHA2_512_CODE: u64 = 0x13;
+const SHA2_256_DIGEST_SIZE: usize = 32;
+const SHA2_512_DIGEST_SIZE: usize = 64;
 
 /// Domain separation label for template metadata hashing.
 const DOMAIN_LABEL: &str = "com.tari.ootle.TemplateMetadata";
@@ -17,6 +21,22 @@ const DOMAIN_LABEL: &str = "com.tari.ootle.TemplateMetadata";
 /// Maximum size of a metadata multihash digest in bytes.
 /// This allows SHA-512 (64 bytes) and is also the IPFS CID default size.
 pub const MAX_DIGEST_SIZE: usize = 64;
+
+fn check_multihash_digest_len(mh: &Multihash<MAX_DIGEST_SIZE>) -> Result<(), String> {
+    let size = usize::from(mh.size());
+    if size == 0 {
+        return Err("Multihash digest must not be empty".to_string());
+    }
+    match mh.code() {
+        SHA2_256_CODE if size != SHA2_256_DIGEST_SIZE => Err(format!(
+            "SHA-256 multihash digest must be {SHA2_256_DIGEST_SIZE} bytes, got {size}"
+        )),
+        SHA2_512_CODE if size != SHA2_512_DIGEST_SIZE => Err(format!(
+            "SHA-512 multihash digest must be {SHA2_512_DIGEST_SIZE} bytes, got {size}"
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// Multihash-encoded hash of template metadata CBOR.
 ///
@@ -31,12 +51,15 @@ impl MetadataHash {
     /// Create a MetadataHash from a raw multihash byte slice.
     /// Returns `None` if the bytes are not a valid multihash or exceed the digest size limit.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        Multihash::from_bytes(bytes).ok().map(Self)
+        let mh = Multihash::from_bytes(bytes).ok()?;
+        check_multihash_digest_len(&mh).ok()?;
+        Some(Self(mh))
     }
 
     /// Verify that this hash matches the given data by re-hashing with domain-separated SHA-256.
     /// Returns an error if the hash function is unsupported.
     pub fn verify(&self, pre_image: &[u8]) -> Result<bool, MetadataHashError> {
+        check_multihash_digest_len(&self.0).map_err(|details| MetadataHashError::InvalidMultihash { details })?;
         match self.0.code() {
             SHA2_256_CODE => {
                 let mut writer = MetadataHashWriter::new();
@@ -61,9 +84,10 @@ impl MetadataHash {
     /// Parse a MetadataHash from a hex string.
     pub fn from_hex(hex: &str) -> Result<Self, MetadataHashError> {
         let bytes = hex::decode(hex).map_err(|_| MetadataHashError::InvalidHex)?;
-        Self::from_bytes(&bytes).ok_or(MetadataHashError::InvalidMultihash {
-            details: "Invalid Multihash bytes from hex".to_string(),
-        })
+        let mh = Multihash::from_bytes(&bytes)
+            .map_err(|e| MetadataHashError::InvalidMultihash { details: e.to_string() })?;
+        check_multihash_digest_len(&mh).map_err(|details| MetadataHashError::InvalidMultihash { details })?;
+        Ok(Self(mh))
     }
 
     /// Return the inner `Multihash`.
@@ -133,6 +157,7 @@ impl borsh::BorshDeserialize for MetadataHash {
     fn deserialize_reader<R: io::Read>(reader: &mut R) -> io::Result<Self> {
         let mh =
             Multihash::<MAX_DIGEST_SIZE>::read(reader).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        check_multihash_digest_len(&mh).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Ok(Self(mh))
     }
 }
@@ -329,5 +354,38 @@ mod tests {
         let bytes = borsh::to_vec(&hash).unwrap();
         let parsed: MetadataHash = borsh::from_slice(&bytes).unwrap();
         assert_eq!(hash, parsed);
+    }
+
+    #[test]
+    fn rejects_empty_or_malformed_digest_lengths() {
+        let empty_sha256 = [0x12u8, 0x00];
+        let empty_sha512 = [0x13u8, 0x00];
+        let short_sha256 = [0x12u8, 0x04, 1, 2, 3, 4];
+        let short_sha512 = [
+            0x13u8, 0x20, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+            7,
+        ];
+        let mut long_sha256 = vec![0x12u8, 0x40];
+        long_sha256.extend_from_slice(&[7u8; 64]);
+
+        for bad in [
+            empty_sha256.as_slice(),
+            empty_sha512.as_slice(),
+            short_sha256.as_slice(),
+            short_sha512.as_slice(),
+            long_sha256.as_slice(),
+        ] {
+            assert!(MetadataHash::from_bytes(bad).is_none(), "{bad:?}");
+            assert!(MetadataHash::from_hex(&hex::encode(bad)).is_err(), "{bad:?}");
+            let cbor = tari_bor::encode(&tari_bor::Value::Bytes(bad.to_vec())).unwrap();
+            assert!(tari_bor::decode_exact::<MetadataHash>(&cbor).is_err(), "{bad:?}");
+        }
+
+        let bad_mh = Multihash::<MAX_DIGEST_SIZE>::wrap(SHA2_256_CODE, &[1, 2, 3, 4]).unwrap();
+        let unverified = MetadataHash::from(bad_mh);
+        assert!(unverified.verify(b"hello world").is_err());
+
+        #[cfg(feature = "borsh")]
+        assert!(borsh::from_slice::<MetadataHash>(&bad_mh.to_bytes()).is_err());
     }
 }

@@ -23,13 +23,21 @@
 mod doc_extract;
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
 pub use doc_extract::{DocExtractError, extract_function_docs};
 pub use tari_ootle_template_metadata;
-use tari_ootle_template_metadata::{MetadataHash, TemplateMetadata, from_cargo_toml};
+use tari_ootle_template_metadata::{
+    CargoTomlError,
+    MetadataHash,
+    TemplateMetadata,
+    from_cargo_toml,
+    is_supported_metadata_url,
+    normalize_category,
+    normalize_tags,
+};
 use url::Url;
 
 /// Result of a successful metadata build.
@@ -172,38 +180,26 @@ impl TemplateMetadataBuilder {
         if let Some(ref tags) = self.tags {
             metadata.tags = tags.clone();
         }
-        let mut seen = HashSet::new();
-        metadata.tags = std::mem::take(&mut metadata.tags)
-            .into_iter()
-            .map(|t| t.trim().to_lowercase())
-            .filter(|t| !t.is_empty() && seen.insert(t.clone()))
-            .collect();
+        metadata.tags = normalize_tags(std::mem::take(&mut metadata.tags));
 
         if let Some(ref category) = self.category {
             metadata.category = Some(category.clone());
         }
-        metadata.category = metadata
-            .category
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .map(str::to_lowercase);
+        metadata.category = normalize_category(metadata.category.as_deref());
         if let Some(ref repository) = self.repository {
-            metadata.repository =
-                Some(Url::parse(repository).map_err(|e| TemplateBuildError::InvalidUrl("repository", e))?);
+            metadata.repository = Some(parse_override_url("repository", repository)?);
         }
         if let Some(ref documentation) = self.documentation {
-            metadata.documentation =
-                Some(Url::parse(documentation).map_err(|e| TemplateBuildError::InvalidUrl("documentation", e))?);
+            metadata.documentation = Some(parse_override_url("documentation", documentation)?);
         }
         if let Some(ref homepage) = self.homepage {
-            metadata.homepage = Some(Url::parse(homepage).map_err(|e| TemplateBuildError::InvalidUrl("homepage", e))?);
+            metadata.homepage = Some(parse_override_url("homepage", homepage)?);
         }
         if let Some(ref license) = self.license {
             metadata.license = Some(license.clone());
         }
         if let Some(ref logo_url) = self.logo_url {
-            metadata.logo_url = Some(Url::parse(logo_url).map_err(|e| TemplateBuildError::InvalidUrl("logo_url", e))?);
+            metadata.logo_url = Some(parse_override_url("logo_url", logo_url)?);
         }
         if let Some(ref extra) = self.extra {
             metadata.extra = extra.clone();
@@ -269,6 +265,17 @@ impl TemplateMetadataBuilder {
             metadata,
         })
     }
+}
+
+fn parse_override_url(field: &'static str, raw: &str) -> Result<Url, TemplateBuildError> {
+    let url = Url::parse(raw).map_err(|e| TemplateBuildError::InvalidUrl(field, e))?;
+    if !is_supported_metadata_url(&url) {
+        return Err(TemplateBuildError::CargoToml(CargoTomlError::InvalidFieldType(
+            field,
+            "http or https URL",
+        )));
+    }
+    Ok(url)
 }
 
 fn resolve_source_path(manifest_dir: &str, override_path: Option<&Path>) -> PathBuf {
@@ -633,5 +640,51 @@ category = "  Utility  "
         let result =
             TemplateMetadataBuilder::new().build_inner(dir.path().to_str().unwrap(), out_dir.to_str().unwrap());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn from_cargo_toml_matches_builder_hash_for_unnormalized_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo_toml = r#"
+[package]
+name = "reproducible-template"
+version = "1.0.0"
+
+[package.metadata.tari-template]
+tags = ["  DeFi ", "DEFI", "", "Token "]
+category = "  Swap  "
+"#;
+        let cargo_toml_path = dir.path().join("Cargo.toml");
+        std::fs::write(&cargo_toml_path, cargo_toml).unwrap();
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let from_manifest = from_cargo_toml(&cargo_toml_path).unwrap();
+        let built = TemplateMetadataBuilder::new()
+            .build_inner(dir.path().to_str().unwrap(), out_dir.to_str().unwrap())
+            .unwrap();
+
+        assert_eq!(from_manifest, built.metadata);
+        assert_eq!(from_manifest.hash().unwrap(), built.hash);
+    }
+
+    #[test]
+    fn rejects_non_http_url_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        create_test_cargo_toml(dir.path());
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let cases: [fn(TemplateMetadataBuilder) -> TemplateMetadataBuilder; 4] = [
+            |b| b.repository("javascript:alert(1)"),
+            |b| b.documentation("data:text/html,hi"),
+            |b| b.homepage("file:///etc/passwd"),
+            |b| b.logo_url("ftp://example.com/logo.png"),
+        ];
+        for configure in cases {
+            let result = configure(TemplateMetadataBuilder::new())
+                .build_inner(dir.path().to_str().unwrap(), out_dir.to_str().unwrap());
+            assert!(result.is_err());
+        }
     }
 }

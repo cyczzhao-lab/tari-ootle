@@ -9,7 +9,7 @@
 
 use std::{fs, path::Path};
 
-use syn::{Token, punctuated::Punctuated};
+use syn::{Token, ext::IdentExt, punctuated::Punctuated};
 use tari_ootle_template_metadata::FunctionDoc;
 
 /// Read the given source file and return one [`FunctionDoc`] per public template function.
@@ -31,7 +31,7 @@ fn extract_from_file(file: &syn::File) -> Vec<FunctionDoc> {
     file.items
         .iter()
         .find_map(|item| match item {
-            syn::Item::Mod(m) if has_template_attr(&m.attrs) => Some(extract_from_mod(m)),
+            syn::Item::Mod(m) if !is_cfg_test(&m.attrs) && has_template_attr(&m.attrs) => Some(extract_from_mod(m)),
             _ => None,
         })
         .unwrap_or_default()
@@ -41,6 +41,40 @@ fn has_template_attr(attrs: &[syn::Attribute]) -> bool {
     attrs
         .iter()
         .any(|attr| attr.path().segments.last().is_some_and(|seg| seg.ident == "template"))
+}
+
+fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        attr.parse_args::<syn::Meta>().is_ok_and(|meta| meta_is_cfg_test(&meta))
+    })
+}
+
+fn meta_is_cfg_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|items| items.iter().any(meta_is_cfg_test)),
+        syn::Meta::List(list) if list.path.is_ident("any") => list
+            .parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|items| !items.is_empty() && items.iter().all(meta_is_cfg_test)),
+        _ => false,
+    }
+}
+
+fn self_ty_matches(ty: &syn::Type, template_name: &syn::Ident) -> bool {
+    match ty {
+        syn::Type::Path(p) => p
+            .path
+            .get_ident()
+            .is_some_and(|ident| ident.unraw() == template_name.unraw()),
+        syn::Type::Group(group) => self_ty_matches(&group.elem, template_name),
+        syn::Type::Paren(paren) => self_ty_matches(&paren.elem, template_name),
+        _ => false,
+    }
 }
 
 fn is_stateless_template(attrs: &[syn::Attribute]) -> bool {
@@ -62,19 +96,21 @@ fn extract_from_mod(m: &syn::ItemMod) -> Vec<FunctionDoc> {
         return items
             .iter()
             .filter_map(|item| match item {
-                syn::Item::Fn(f) if matches!(f.vis, syn::Visibility::Public(_)) => Some(FunctionDoc {
-                    name: f.sig.ident.to_string(),
-                    doc: extract_doc_lines(&f.attrs),
-                }),
+                syn::Item::Fn(f) if !is_cfg_test(&f.attrs) && matches!(f.vis, syn::Visibility::Public(_)) => {
+                    Some(FunctionDoc {
+                        name: f.sig.ident.to_string(),
+                        doc: extract_doc_lines(&f.attrs),
+                    })
+                },
                 _ => None,
             })
             .collect();
     }
 
-    // The template name is taken from the first public struct or enum (mirrors template_macros).
+    // The template name is taken from the first public non-test struct or enum (mirrors template_macros).
     let Some(template_name) = items.iter().find_map(|item| match item {
-        syn::Item::Struct(s) if matches!(s.vis, syn::Visibility::Public(_)) => Some(&s.ident),
-        syn::Item::Enum(e) if matches!(e.vis, syn::Visibility::Public(_)) => Some(&e.ident),
+        syn::Item::Struct(s) if !is_cfg_test(&s.attrs) && matches!(s.vis, syn::Visibility::Public(_)) => Some(&s.ident),
+        syn::Item::Enum(e) if !is_cfg_test(&e.attrs) && matches!(e.vis, syn::Visibility::Public(_)) => Some(&e.ident),
         _ => None,
     }) else {
         return Vec::new();
@@ -84,8 +120,9 @@ fn extract_from_mod(m: &syn::ItemMod) -> Vec<FunctionDoc> {
         .iter()
         .filter_map(|item| match item {
             syn::Item::Impl(impl_block)
-                if impl_block.trait_.is_none() &&
-                    matches!(&*impl_block.self_ty, syn::Type::Path(p) if p.path.is_ident(template_name)) =>
+                if !is_cfg_test(&impl_block.attrs) &&
+                    impl_block.trait_.is_none() &&
+                    self_ty_matches(&impl_block.self_ty, template_name) =>
             {
                 Some(&impl_block.items)
             },
@@ -93,7 +130,7 @@ fn extract_from_mod(m: &syn::ItemMod) -> Vec<FunctionDoc> {
         })
         .flatten()
         .filter_map(|impl_item| match impl_item {
-            syn::ImplItem::Fn(f) if matches!(f.vis, syn::Visibility::Public(_)) => Some(f),
+            syn::ImplItem::Fn(f) if !is_cfg_test(&f.attrs) && matches!(f.vis, syn::Visibility::Public(_)) => Some(f),
             _ => None,
         })
         .map(|f| FunctionDoc {
@@ -335,5 +372,84 @@ mod tests {
         let out = parse(src);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].doc, "Line one.\nLine two.");
+    }
+
+    #[test]
+    fn ignores_cfg_test_modules_structs_impls_and_functions() {
+        let stateful = r#"
+            #[cfg(test)]
+            #[template]
+            mod test_only_mod {
+                pub struct Fake;
+                impl Fake {
+                    pub fn fake() {}
+                }
+            }
+
+            #[template]
+            mod real_mod {
+                #[cfg(test)]
+                pub struct TestFixture;
+
+                pub struct RealTpl;
+
+                #[cfg(test)]
+                impl RealTpl {
+                    pub fn impl_test_helper(&self) {}
+                }
+
+                impl RealTpl {
+                    /// Mint tokens.
+                    pub fn mint(&mut self) {}
+
+                    #[cfg(test)]
+                    pub fn fn_test_helper(&self) {}
+
+                    #[cfg(all(unix, test))]
+                    pub fn unix_test_helper(&self) {}
+                }
+            }
+        "#;
+        let out = parse(stateful);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "mint");
+        assert_eq!(out[0].doc, "Mint tokens.");
+
+        let stateless = r#"
+            #[template(stateless)]
+            mod stateless_mod {
+                #[cfg(test)]
+                pub fn test_entry() {}
+
+                /// Production entry.
+                pub fn run() {}
+            }
+        "#;
+        let stateless_out = parse(stateless);
+        assert_eq!(stateless_out.len(), 1);
+        assert_eq!(stateless_out[0].name, "run");
+    }
+
+    #[test]
+    fn extracts_functions_when_self_ty_is_parenthesized_or_raw_ident() {
+        let src = r#"
+            #[template]
+            mod tpl {
+                pub struct r#Match;
+
+                impl Match {
+                    /// Start match.
+                    pub fn start() {}
+                }
+
+                impl (r#Match) {
+                    /// Finish match.
+                    pub fn finish(&mut self) {}
+                }
+            }
+        "#;
+        let out = parse(src);
+        let names: Vec<_> = out.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["start", "finish"]);
     }
 }
