@@ -8,7 +8,8 @@ use ootle_byte_type::{ConvertFromByteType, ToByteType};
 use tari_crypto::ristretto::{RistrettoPublicKey, pedersen::PedersenCommitment};
 use tari_engine_types::crypto::OutputBody;
 use tari_ootle_common_types::optional::{IsNotFoundError, Optional};
-use tari_ootle_wallet_crypto::{MaskAndValue, kdfs};
+use tari_ootle_transaction::MAX_TRANSACTION_INPUTS;
+use tari_ootle_wallet_crypto::{MaskAndValue, encrypted_data::unblind_output, kdfs};
 use tari_template_lib::types::{Amount, ComponentAddress, ResourceAddress, VaultId, crypto::PedersenCommitmentBytes};
 
 use crate::{
@@ -17,6 +18,7 @@ use crate::{
         accounts::AccountsApiError,
         confidential_crypto::{ConfidentialCryptoApi, ConfidentialCryptoApiError},
         key_manager::{KeyManagerApi, KeyManagerApiError},
+        stealth_outputs::NON_UTXO_INPUT_RESERVE,
     },
     models::{Account, ConfidentialOutputModel, OutputStatus, WalletLockId, WalletSecretKey},
     storage::{
@@ -30,6 +32,10 @@ use crate::{
 };
 
 const LOG_TARGET: &str = "tari::ootle::wallet_sdk::apis::confidential_outputs";
+
+/// Maximum confidential inputs a single transaction may declare, leaving [`NON_UTXO_INPUT_RESERVE`] slots of
+/// [`MAX_TRANSACTION_INPUTS`] for the account, vaults, resource, and optional badge substates.
+pub const MAX_CONFIDENTIAL_INPUTS: usize = MAX_TRANSACTION_INPUTS - NON_UTXO_INPUT_RESERVE;
 
 pub struct ConfidentialOutputsApi<'a, TSpec: WalletSdkSpec> {
     store: &'a TSpec::Store,
@@ -59,10 +65,26 @@ where TSpec: WalletSdkSpec
         amount: A,
     ) -> Result<(Vec<ConfidentialOutputModel>, Amount), ConfidentialOutputsApiError> {
         let amount = amount.into();
+        if amount.is_zero() {
+            return Ok((Vec::new(), Amount::zero()));
+        }
+
         self.store.with_write_tx(|tx| {
-            let (outputs, total_output_amount) = self.lock_outputs_internal(tx, lock_id, vault_id, amount)?;
+            let (outputs, total_output_amount) =
+                self.lock_outputs_internal(tx, lock_id, vault_id, amount, MAX_CONFIDENTIAL_INPUTS)?;
 
             if total_output_amount < amount {
+                if outputs.len() >= MAX_CONFIDENTIAL_INPUTS &&
+                    tx.confidential_outputs_lock_smallest_amount(vault_id, lock_id)
+                        .optional()?
+                        .is_some()
+                {
+                    return Err(ConfidentialOutputsApiError::InputLimitReached {
+                        max: MAX_CONFIDENTIAL_INPUTS,
+                        locked: total_output_amount,
+                        required: amount,
+                    });
+                }
                 return Err(ConfidentialOutputsApiError::InsufficientFunds);
             }
 
@@ -76,8 +98,12 @@ where TSpec: WalletSdkSpec
         vault_id: &VaultId,
         amount: Amount,
     ) -> Result<(Vec<ConfidentialOutputModel>, Amount), ConfidentialOutputsApiError> {
+        if amount.is_zero() {
+            return Ok((Vec::new(), Amount::zero()));
+        }
+
         self.store
-            .with_write_tx(|tx| self.lock_outputs_internal(tx, locked_id, vault_id, amount))
+            .with_write_tx(|tx| self.lock_outputs_internal(tx, locked_id, vault_id, amount, MAX_CONFIDENTIAL_INPUTS))
     }
 
     fn lock_outputs_internal<TTx: WalletStoreWriter>(
@@ -86,16 +112,23 @@ where TSpec: WalletSdkSpec
         lock_id: WalletLockId,
         vault_id: &VaultId,
         amount: Amount,
+        max_inputs: usize,
     ) -> Result<(Vec<ConfidentialOutputModel>, Amount), ConfidentialOutputsApiError> {
         let mut total_output_amount = Amount::zero();
         let mut outputs = Vec::new();
-        while total_output_amount < amount {
+        while total_output_amount < amount && outputs.len() < max_inputs {
             let output = tx
                 .confidential_outputs_lock_smallest_amount(vault_id, lock_id)
                 .optional()?;
             match output {
                 Some(output) => {
-                    total_output_amount += output.value;
+                    total_output_amount = total_output_amount.checked_add(output.value).ok_or_else(|| {
+                        ConfidentialOutputsApiError::InvariantError {
+                            details: format!(
+                                "Locked confidential output total overflowed Amount::MAX in vault {vault_id}"
+                            ),
+                        }
+                    })?;
                     outputs.push(output);
                 },
                 None => {
@@ -146,12 +179,19 @@ where TSpec: WalletSdkSpec
                 },
             };
 
-            let decrypted = self.crypto_api.decrypt_output_data(
-                &shared_decrypt_key,
-                &output.commitment,
-                &output.encrypted_data,
-                true,
-            )?;
+            let decrypted = unblind_output(&output.commitment, &output.encrypted_data, &shared_decrypt_key, true)
+                .map_err(ConfidentialCryptoApiError::from)?;
+
+            if Amount::from(decrypted.value()) != output.value {
+                return Err(ConfidentialOutputsApiError::InvariantError {
+                    details: format!(
+                        "Decrypted value ({}) does not match stored value ({}) for output commitment {}",
+                        decrypted.value(),
+                        output.value,
+                        output.commitment
+                    ),
+                });
+            }
 
             // We're resolving for spending so we don't need the memo
             outputs_with_masks.push(decrypted.into_mask_and_value());
@@ -339,31 +379,51 @@ where TSpec: WalletSdkSpec
             }
         })?;
 
-        let output_stealth_public_nonce =
-            RistrettoPublicKey::convert_from_byte_type(&output.public_nonce).map_err(|e| {
-                ConfidentialOutputsApiError::InvalidParameter {
-                    param: "stealth_public_nonce",
-                    reason: format!("Failed to parse stealth public nonce: {}", e),
+        let (value, memo, status, sender_public_nonce) = match RistrettoPublicKey::convert_from_byte_type(
+            &output.public_nonce,
+        ) {
+            Ok(output_stealth_public_nonce) => {
+                let nonce_bytes = output_stealth_public_nonce.to_byte_type();
+                let unblinded_result = self.crypto_api.unblind_output(
+                    &commitment,
+                    &output.encrypted_data,
+                    &key.secret,
+                    &output_stealth_public_nonce,
+                    false,
+                );
+                match unblinded_result {
+                    Ok(decrypted) if decrypted.value() > 0 && decrypted.value() >= output.minimum_value_promise => {
+                        (decrypted.value(), decrypted.memo, OutputStatus::Unspent, nonce_bytes)
+                    },
+                    Ok(decrypted) => {
+                        warn!(
+                            target: LOG_TARGET,
+                            "Unblinded output value ({}) is zero or below minimum_value_promise ({}). Marking invalid. (commitment: {})",
+                            decrypted.value(),
+                            output.minimum_value_promise,
+                            commitment
+                        );
+                        (0, None, OutputStatus::Invalid, nonce_bytes)
+                    },
+                    Err(e) => {
+                        warn!(
+                            target: LOG_TARGET,
+                            "Failed to unblind output. (commitment: {}, error: {})",
+                            commitment,
+                            e
+                        );
+                        (0, None, OutputStatus::Invalid, nonce_bytes)
+                    },
                 }
-            })?;
-
-        let unblinded_result = self.crypto_api.unblind_output(
-            &commitment,
-            &output.encrypted_data,
-            &key.secret,
-            &output_stealth_public_nonce,
-            false,
-        );
-        let (value, memo, status) = match unblinded_result {
-            Ok(output) => (output.value(), output.memo, OutputStatus::Unspent),
+            },
             Err(e) => {
                 warn!(
                     target: LOG_TARGET,
-                    "Failed to unblind output. (commitment: {}, error: {})",
+                    "Failed to parse stealth public nonce for output commitment {}: {}. Recording as invalid.",
                     commitment,
                     e
                 );
-                (0, None, OutputStatus::Invalid)
+                (0, None, OutputStatus::Invalid, output.public_nonce)
             },
         };
 
@@ -372,7 +432,7 @@ where TSpec: WalletSdkSpec
             vault_id,
             commitment,
             value: value.into(),
-            sender_public_nonce: Some(output_stealth_public_nonce.to_byte_type()),
+            sender_public_nonce: Some(sender_public_nonce),
             view_only_key_id: key.key_id,
             owner_key_id: account.owner_key_id,
             encrypted_data: output.encrypted_data.clone(),
@@ -390,6 +450,15 @@ pub enum ConfidentialOutputsApiError {
     StoreError(#[from] WalletStorageError),
     #[error("Confidential crypto error: {0}")]
     ConfidentialCrypto(#[from] ConfidentialCryptoApiError),
+    #[error(
+        "Reached the limit of {max} inputs for one transaction with {locked} of {required} covered: the balance is \
+         spread across more confidential outputs than one transaction can spend, and has to be consolidated first"
+    )]
+    InputLimitReached {
+        max: usize,
+        locked: Amount,
+        required: Amount,
+    },
     #[error("Insufficient funds")]
     InsufficientFunds,
     #[error("Key manager error: {0}")]

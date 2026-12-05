@@ -365,3 +365,368 @@ async fn prefer_confidential_respects_locked_revealed_balance() {
         "expected InsufficientFunds, got: {err}"
     );
 }
+
+#[test]
+fn verify_and_update_records_malformed_nonce_zero_value_and_underpromised_outputs_as_invalid() {
+    use tari_crypto::{keys::PublicKey as _, ristretto::RistrettoPublicKey};
+    use tari_template_lib::types::crypto::RistrettoPublicKeyBytes;
+
+    use crate::support::{random_key, random_keypair};
+
+    let test = Test::new();
+    let sdk = test.sdk();
+    let account = sdk
+        .accounts_api()
+        .get_account_by_address(&Test::test_account_address())
+        .unwrap();
+    let view_pk = sdk
+        .key_manager_api()
+        .get_public_key(account.view_only_key_id())
+        .unwrap()
+        .public_key;
+
+    // 1. Valid commitment, non-canonical public_nonce bytes ([0xff; 32]).
+    let mask_bad_nonce = random_key();
+    let c_bad_nonce = get_commitment_factory()
+        .commit_value(&mask_bad_nonce, 42)
+        .to_byte_type();
+    let out_bad_nonce = OutputBody {
+        public_nonce: RistrettoPublicKeyBytes::from([0xff; 32]),
+        encrypted_data: EncryptedData::try_from(vec![0; EncryptedData::min_size()]).unwrap(),
+        minimum_value_promise: 1,
+        viewable_balance: None,
+    };
+
+    // 2. Valid commitment and encrypted data for zero value.
+    let mask_zero = random_key();
+    let (nonce_zero, pub_nonce_zero) = random_keypair();
+    let c_zero = get_commitment_factory().commit_value(&mask_zero, 0).to_byte_type();
+    let enc_zero = sdk
+        .confidential_crypto_api()
+        .encrypt_value_and_mask(0, &mask_zero, &view_pk, &nonce_zero, None)
+        .unwrap();
+    let out_zero = OutputBody {
+        public_nonce: pub_nonce_zero.to_byte_type(),
+        encrypted_data: enc_zero,
+        minimum_value_promise: 0,
+        viewable_balance: None,
+    };
+
+    // 3. Valid commitment and encrypted data for 50, but minimum_value_promise claims 100.
+    let mask_under = random_key();
+    let (nonce_under, pub_nonce_under) = random_keypair();
+    let c_under = get_commitment_factory().commit_value(&mask_under, 50).to_byte_type();
+    let enc_under = sdk
+        .confidential_crypto_api()
+        .encrypt_value_and_mask(50, &mask_under, &view_pk, &nonce_under, None)
+        .unwrap();
+    let out_under = OutputBody {
+        public_nonce: pub_nonce_under.to_byte_type(),
+        encrypted_data: enc_under,
+        minimum_value_promise: 100,
+        viewable_balance: None,
+    };
+
+    // 4. Control: well-formed output of 75 with minimum_value_promise = 1.
+    let mask_ok = random_key();
+    let (nonce_ok, pub_nonce_ok) = random_keypair();
+    let c_ok = get_commitment_factory().commit_value(&mask_ok, 75).to_byte_type();
+    let enc_ok = sdk
+        .confidential_crypto_api()
+        .encrypt_value_and_mask(75, &mask_ok, &view_pk, &nonce_ok, None)
+        .unwrap();
+    let out_ok = OutputBody {
+        public_nonce: RistrettoPublicKey::from_secret_key(&nonce_ok).to_byte_type(),
+        encrypted_data: enc_ok,
+        minimum_value_promise: 1,
+        viewable_balance: None,
+    };
+    assert_eq!(out_ok.public_nonce, pub_nonce_ok.to_byte_type());
+
+    let batch = [
+        (&c_bad_nonce, &out_bad_nonce),
+        (&c_zero, &out_zero),
+        (&c_under, &out_under),
+        (&c_ok, &out_ok),
+    ];
+    sdk.confidential_outputs_api()
+        .verify_and_update_confidential_outputs(account.account(), Test::test_vault_address(), batch)
+        .unwrap();
+
+    let stored = sdk
+        .confidential_outputs_api()
+        .outputs_get_many(
+            &STEALTH_TARI_RESOURCE_ADDRESS,
+            Some(&Test::test_account_address()),
+            None,
+        )
+        .unwrap();
+
+    for bad_commitment in [c_bad_nonce, c_zero, c_under] {
+        let record = stored.iter().find(|o| o.commitment == bad_commitment).expect(
+            "malformed or invalid output must be recorded as Invalid so vault refresh does not re-fetch forever",
+        );
+        assert_eq!(record.status, OutputStatus::Invalid);
+        assert_eq!(record.value, 0u64);
+    }
+
+    let valid_record = stored.iter().find(|o| o.commitment == c_ok).unwrap();
+    assert_eq!(valid_record.status, OutputStatus::Unspent);
+    assert_eq!(valid_record.value, 75u64);
+    assert_eq!(test.get_unspent_balance(), 75u64);
+}
+
+#[test]
+fn resolve_output_masks_rejects_stored_value_mismatch() {
+    use tari_ootle_wallet_sdk::apis::confidential_outputs::ConfidentialOutputsApiError;
+
+    use crate::support::{random_key, random_keypair};
+
+    let test = Test::new();
+    let sdk = test.sdk();
+    let view_key_id = KeyId::derived(KeyBranch::ViewOnlyKey, 0);
+    let view_pk = sdk.key_manager_api().get_public_key(view_key_id).unwrap().public_key;
+
+    let mask = random_key();
+    let (nonce_sk, nonce_pk) = random_keypair();
+    let commitment = get_commitment_factory().commit_value(&mask, 50).to_byte_type();
+    let encrypted_data = sdk
+        .confidential_crypto_api()
+        .encrypt_value_and_mask(50, &mask, &view_pk, &nonce_sk, None)
+        .unwrap();
+
+    let mismatched_model = ConfidentialOutputModel {
+        account_address: Test::test_account_address(),
+        vault_id: Test::test_vault_address(),
+        commitment,
+        value: 100u64.into(),
+        sender_public_nonce: Some(nonce_pk.to_byte_type()),
+        view_only_key_id: view_key_id,
+        owner_key_id: Some(KeyId::derived(KeyBranch::Account, 0)),
+        encrypted_data,
+        public_asset_tag: None,
+        memo: None,
+        status: OutputStatus::LockedForSpend,
+        lock_id: None,
+    };
+
+    let err = sdk
+        .confidential_outputs_api()
+        .resolve_output_masks(vec![mismatched_model.clone()])
+        .expect_err("stored output value disagreeing with decrypted payload must be rejected");
+    assert!(
+        matches!(err, ConfidentialOutputsApiError::InvariantError { .. }),
+        "expected InvariantError, got: {err}"
+    );
+
+    let mut matching_model = mismatched_model;
+    matching_model.value = 50u64.into();
+    let resolved = sdk
+        .confidential_outputs_api()
+        .resolve_output_masks(vec![matching_model])
+        .unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].value, 50);
+    assert_eq!(resolved[0].mask, mask);
+}
+
+#[test]
+fn confidential_output_locking_enforces_per_transaction_input_budget() {
+    use tari_ootle_transaction::MAX_TRANSACTION_INPUTS;
+    use tari_ootle_wallet_sdk::apis::stealth_outputs::NON_UTXO_INPUT_RESERVE;
+    use tari_template_lib::types::Amount;
+
+    use crate::support::random_key;
+
+    let test = Test::new();
+    let sdk = test.sdk();
+    let max_confidential_inputs = MAX_TRANSACTION_INPUTS - NON_UTXO_INPUT_RESERVE;
+
+    for _ in 0..(max_confidential_inputs + 3) {
+        let mask = random_key();
+        let commitment = get_commitment_factory().commit_value(&mask, 1).to_byte_type();
+        sdk.confidential_outputs_api()
+            .add_output(ConfidentialOutputModel {
+                account_address: Test::test_account_address(),
+                vault_id: Test::test_vault_address(),
+                commitment,
+                value: 1u64.into(),
+                sender_public_nonce: None,
+                view_only_key_id: KeyId::derived(KeyBranch::ViewOnlyKey, 0),
+                owner_key_id: Some(KeyId::derived(KeyBranch::Account, 0)),
+                encrypted_data: EncryptedData::try_from(vec![0; EncryptedData::min_size()]).unwrap(),
+                public_asset_tag: None,
+                memo: None,
+                status: OutputStatus::Unspent,
+                lock_id: None,
+            })
+            .unwrap();
+    }
+
+    // Partial selection stops at the per-transaction input ceiling so PreferConfidential can top up from revealed
+    // funds.
+    let partial_lock = test.new_lock().keep_locked();
+    let (partial_outputs, partial_total) = sdk
+        .confidential_outputs_api()
+        .lock_outputs_until_partial_amount(partial_lock, &Test::test_vault_address(), 1_000u64.into())
+        .unwrap();
+    assert_eq!(partial_outputs.len(), max_confidential_inputs);
+    assert_eq!(partial_total, Amount::from_usize(max_confidential_inputs));
+    sdk.locks_api().release_lock(partial_lock).unwrap();
+
+    // Zero-amount requests return empty without locking anything.
+    let (zero_outputs, zero_total) = sdk
+        .confidential_outputs_api()
+        .lock_outputs_by_amount(partial_lock, &Test::test_vault_address(), 0u64)
+        .unwrap();
+    assert!(zero_outputs.is_empty());
+    assert_eq!(zero_total, Amount::zero());
+
+    // Exact-or-more confidential-only locking fails with InputLimitReached and rolls back when reaching the target
+    // would exceed the per-transaction ceiling.
+    let full_lock = test.new_lock().keep_locked();
+    let err = sdk
+        .confidential_outputs_api()
+        .lock_outputs_by_amount(
+            full_lock,
+            &Test::test_vault_address(),
+            Amount::from_usize(max_confidential_inputs + 2),
+        )
+        .expect_err("locking more confidential inputs than one transaction can declare must fail");
+    assert!(
+        matches!(
+            err,
+            tari_ootle_wallet_sdk::apis::confidential_outputs::ConfidentialOutputsApiError::InputLimitReached {
+                max,
+                ..
+            } if max == max_confidential_inputs
+        ),
+        "expected InputLimitReached, got: {err}"
+    );
+
+    let still_locked = test
+        .store()
+        .with_read_tx(|tx| tx.confidential_outputs_get_locked_by_lock_id(full_lock))
+        .unwrap();
+    assert!(
+        still_locked.is_empty(),
+        "failed lock_outputs_by_amount must roll back locked outputs"
+    );
+}
+
+#[test]
+fn initialize_cipher_seed_validates_mnemonic_first_and_persists_seed_with_recovery_flag_atomically() {
+    use std::{
+        str::FromStr,
+        sync::{Arc, Mutex},
+    };
+
+    use tari_crypto::tari_utilities::SafePassword;
+    use tari_ootle_address::Network;
+    use tari_ootle_wallet_sdk::{
+        IndexerTrust,
+        SeedWords,
+        WalletSdk,
+        WalletSdkConfig,
+        apis::config::ConfigKey,
+        cipher_seed::CipherSeedRestore,
+        models::EpochBirthday,
+        storage::{ReadableWalletStore, WalletStorageError, WriteableWalletStore},
+    };
+    use tari_ootle_wallet_storage_sqlite::SqliteWalletStore;
+
+    use crate::support::{PanicNetworkInterface, TestSdkSpec};
+
+    #[derive(Clone)]
+    struct FailSecondWriteStore {
+        inner: SqliteWalletStore,
+        remaining_writes: Arc<Mutex<usize>>,
+    }
+
+    impl ReadableWalletStore for FailSecondWriteStore {
+        type ReadTransaction<'a> = <SqliteWalletStore as ReadableWalletStore>::ReadTransaction<'a>;
+
+        fn create_read_tx(&self) -> Result<Self::ReadTransaction<'_>, WalletStorageError> {
+            self.inner.create_read_tx()
+        }
+    }
+
+    impl WriteableWalletStore for FailSecondWriteStore {
+        type WriteTransaction<'a> = <SqliteWalletStore as WriteableWalletStore>::WriteTransaction<'a>;
+
+        fn create_write_tx(&self) -> Result<Self::WriteTransaction<'_>, WalletStorageError> {
+            let mut rem = self.remaining_writes.lock().unwrap();
+            let Some(next) = rem.checked_sub(1) else {
+                return Err(WalletStorageError::general(
+                    "create_write_tx",
+                    "simulated write failure",
+                ));
+            };
+            *rem = next;
+            drop(rem);
+            self.inner.create_write_tx()
+        }
+    }
+
+    struct LimitedSdkSpec;
+    impl tari_ootle_wallet_sdk::WalletSdkSpec for LimitedSdkSpec {
+        type KeyStore = tari_ootle_wallet_sdk::local_key_store::LocalKeyStore;
+        type NetworkInterface = PanicNetworkInterface;
+        type Store = FailSecondWriteStore;
+    }
+
+    // 1. Invalid mnemonic is rejected with CipherError before touching PasswordManager / KeyringPasswordEntryKey.
+    let temp = tempfile::tempdir().unwrap();
+    let sqlite = SqliteWalletStore::try_open(temp.path().join("wallet.sqlite")).unwrap();
+    sqlite.run_migrations().unwrap();
+    let mut sdk_no_keyring = WalletSdk::<TestSdkSpec>::initialize_with_local_key_store(
+        sqlite.clone(),
+        PanicNetworkInterface,
+        WalletSdkConfig {
+            network: Network::LocalNet,
+            override_keyring_password: None,
+            indexer_trust: IndexerTrust::Trust,
+        },
+        EpochBirthday::far_future(),
+    )
+    .unwrap();
+    let invalid_words: SeedWords = "not a valid recovery phrase".parse().unwrap();
+    let err = sdk_no_keyring
+        .initialize_cipher_seed(CipherSeedRestore::FromSeedWords(&invalid_words))
+        .expect_err("invalid seed words must fail");
+    assert!(
+        err.to_string().contains("Cipher error"),
+        "expected Cipher error before password/keyring mutation, got: {err}"
+    );
+    assert!(
+        !sdk_no_keyring
+            .config_api()
+            .exists(ConfigKey::KeyringPasswordEntryKey)
+            .unwrap(),
+        "invalid mnemonic must not persist a keyring entry key"
+    );
+
+    // 2. CipherSeed and RecoveryNeeded are persisted in a single write transaction so a crash cannot brick startup.
+    let store = FailSecondWriteStore {
+        inner: sqlite.clone(),
+        // 1 write tx for check_or_set_store_network already happened above; allow exactly 1 write tx for seed init.
+        remaining_writes: Arc::new(Mutex::new(1)),
+    };
+    let mut sdk_atomic = WalletSdk::<LimitedSdkSpec>::initialize_with_local_key_store(
+        store,
+        PanicNetworkInterface,
+        WalletSdkConfig {
+            network: Network::LocalNet,
+            override_keyring_password: Some(SafePassword::from_str("test-password").unwrap()),
+            indexer_trust: IndexerTrust::Trust,
+        },
+        EpochBirthday::far_future(),
+    )
+    .unwrap();
+    assert!(
+        !sdk_atomic
+            .initialize_cipher_seed(CipherSeedRestore::CreateNewIfRequired)
+            .unwrap(),
+        "CipherSeed and RecoveryNeeded must commit together in a single write transaction"
+    );
+}

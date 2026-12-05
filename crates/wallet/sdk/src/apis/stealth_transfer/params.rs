@@ -115,14 +115,32 @@ impl StealthTransferParams {
         // A TARI transfer may select inputs covering the outputs and the fee together.
         self.total_output_amount_with_fee(Amount::from(self.max_fee))?;
 
-        if let Some(swap) = &self.fee_params.pay_fee_with_swap &&
-            !swap.input_amount.is_positive()
+        if let Some(swap) = &self.fee_params.pay_fee_with_swap {
+            if !swap.input_amount.is_positive() {
+                return Err(StealthTransferApiError::InvalidParameter {
+                    param: "pay_fee_with_swap.input_amount",
+                    reason: "The amount of the input resource to swap for the fee must be specified. Use \
+                             swap_pools.get_exchange_rate to estimate it."
+                        .to_string(),
+                });
+            }
+            if swap.min_xtr_output_amount < Amount::from(self.max_fee) {
+                return Err(StealthTransferApiError::InvalidParameter {
+                    param: "pay_fee_with_swap.min_xtr_output_amount",
+                    reason: format!(
+                        "Minimum XTR swap output ({}) must be at least max_fee ({})",
+                        swap.min_xtr_output_amount, self.max_fee
+                    ),
+                });
+            }
+        }
+
+        if let BadgeUsage::AmountOfResource { amount, .. } = &self.badge_usage &&
+            !amount.is_positive()
         {
             return Err(StealthTransferApiError::InvalidParameter {
-                param: "pay_fee_with_swap.input_amount",
-                reason: "The amount of the input resource to swap for the fee must be specified. Use \
-                         swap_pools.get_exchange_rate to estimate it."
-                    .to_string(),
+                param: "badge_usage",
+                reason: "Badge resource proof amount must be greater than zero".to_string(),
             });
         }
 
@@ -537,6 +555,46 @@ mod tests {
         params_paying_fee_with_swap(2100)
             .validate(NETWORK)
             .expect("a fee swap with an explicit input amount is valid");
+    }
+
+    #[test]
+    fn rejects_a_fee_swap_with_min_xtr_output_below_max_fee() {
+        let mut params = params_paying_fee_with_swap(2100);
+        params
+            .fee_params
+            .pay_fee_with_swap
+            .as_mut()
+            .unwrap()
+            .min_xtr_output_amount = Amount::from(params.max_fee - 1);
+        let err = params
+            .validate(NETWORK)
+            .expect_err("fee swap slippage floor below max_fee cannot satisfy take_from_bucket(max_fee)");
+        assert!(
+            matches!(err, StealthTransferApiError::InvalidParameter {
+                param: "pay_fee_with_swap.min_xtr_output_amount",
+                ..
+            }),
+            "expected InvalidParameter naming pay_fee_with_swap.min_xtr_output_amount, got: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_a_zero_amount_resource_badge() {
+        let mut params = params_paying_to(100, 0, PayTo::StealthPublicKey);
+        params.badge_usage = BadgeUsage::AmountOfResource {
+            resource: STEALTH_TARI_RESOURCE_ADDRESS,
+            amount: Amount::zero(),
+        };
+        let err = params
+            .validate(NETWORK)
+            .expect_err("a zero-amount resource badge must be rejected before locking inputs");
+        assert!(
+            matches!(err, StealthTransferApiError::InvalidParameter {
+                param: "badge_usage",
+                ..
+            }),
+            "expected InvalidParameter naming badge_usage, got: {err}"
+        );
     }
 
     fn params_with_outputs(amounts: &[(Amount, u64)], max_fee: u64) -> StealthTransferParams {

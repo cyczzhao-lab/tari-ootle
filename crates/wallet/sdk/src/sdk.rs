@@ -43,7 +43,7 @@ use crate::{
     local_key_store::LocalKeyStore,
     models::EpochBirthday,
     spec::WalletSdkSpec,
-    storage::WalletStorageError,
+    storage::{WalletStorageError, WalletStoreWriter, WriteableWalletStore},
 };
 
 const LOG_TARGET: &str = "wallet::sdk::api";
@@ -339,26 +339,28 @@ where TSpec: WalletSdkSpec<KeyStore = LocalKeyStore>
         Ok(Some(Arc::new(cipher_seed)))
     }
 
-    fn create_cipher_seed(&mut self) -> Result<(), WalletSdkError> {
+    fn persist_cipher_seed(&mut self, cipher_seed: CipherSeed, recovery_needed: bool) -> Result<(), WalletSdkError> {
         let password = self.password_manager_api().create_cipher_seed_password()?;
-        self.imported_keys.lock().unwrap().clear();
-        let cipher_seed = CipherSeed::random();
         let encrypted_cipher_seed = cipher_seed.encipher(Some(password))?;
-        self.config_api().set(ConfigKey::CipherSeed, &encrypted_cipher_seed)?;
+        self.store.with_write_tx(|tx| {
+            tx.config_set(ConfigKey::CipherSeed.as_key_str(), &encrypted_cipher_seed, false)?;
+            tx.config_set(ConfigKey::RecoveryNeeded.as_key_str(), &recovery_needed, false)?;
+            Ok::<_, WalletStorageError>(())
+        })?;
+        self.imported_keys.lock().unwrap().clear();
         self.key_store.set_cipher_seed(cipher_seed);
         Ok(())
+    }
+
+    fn create_cipher_seed(&mut self) -> Result<(), WalletSdkError> {
+        self.persist_cipher_seed(CipherSeed::random(), false)
     }
 
     /// Restores cipher seed from seed words, encrypts with a new random password (and saves to OS keychain)
     /// and replaces current cipher seed in the DB (to let every component use the new seed).
     fn restore_cipher_seed_from_seed_words(&mut self, seed_words: &SeedWords) -> Result<(), WalletSdkError> {
-        let password = self.password_manager_api().create_cipher_seed_password()?;
-        self.imported_keys.lock().unwrap().clear();
         let cipher_seed = CipherSeed::from_mnemonic(seed_words, None)?;
-        let encrypted_cipher_seed = cipher_seed.encipher(Some(password))?;
-        self.config_api().set(ConfigKey::CipherSeed, &encrypted_cipher_seed)?;
-        self.key_store.set_cipher_seed(cipher_seed);
-        Ok(())
+        self.persist_cipher_seed(cipher_seed, true)
     }
 
     /// Retrieve the seed words from current cipher seed stored.
@@ -392,13 +394,11 @@ where TSpec: WalletSdkSpec<KeyStore = LocalKeyStore>
             None => match restore {
                 CipherSeedRestore::CreateNewIfRequired => {
                     self.create_cipher_seed()?;
-                    self.config_api().set(ConfigKey::RecoveryNeeded, &false)?;
                     Ok(false)
                 },
                 CipherSeedRestore::FromSeedWords(seed_words) => {
                     self.restore_cipher_seed_from_seed_words(seed_words)?;
                     info!(target: LOG_TARGET, "🔑 Successfully restored wallet seed key!");
-                    self.config_api().set(ConfigKey::RecoveryNeeded, &true)?;
                     Ok(true)
                 },
             },

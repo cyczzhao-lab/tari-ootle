@@ -108,3 +108,129 @@ mod encrypted_data {
         assert_eq!(decrypted.memo(), Some(&memo));
     }
 }
+
+mod confidential_proofs {
+    use tari_engine_types::confidential::MIN_CONFIDENTIAL_OUTPUT_VALUE_PROMISE;
+    use tari_ootle_wallet_crypto::{MaskAndValue, OutputWitness};
+    use tari_template_lib::types::{Amount, EncryptedData};
+
+    use super::*;
+    use crate::support::Test;
+
+    fn witness_with(
+        amount: u64,
+        mask: tari_crypto::ristretto::RistrettoSecretKey,
+        minimum_value_promise: u64,
+    ) -> OutputWitness {
+        let (_, public_nonce) = random_keypair();
+        OutputWitness {
+            amount,
+            mask,
+            sender_public_nonce: public_nonce,
+            encrypted_data: EncryptedData::try_from(vec![0; EncryptedData::min_size()]).unwrap(),
+            minimum_value_promise,
+            resource_view_key: None,
+        }
+    }
+
+    #[test]
+    fn confidential_crypto_rejects_empty_zero_value_and_invalid_promise_proofs() {
+        let test = Test::new();
+        let crypto = test.sdk().confidential_crypto_api();
+
+        // 1. Zero-amount output proof with zero revealed amount must not silently return an empty proof.
+        crypto
+            .generate_output_proof(
+                &witness_with(0, random_key(), MIN_CONFIDENTIAL_OUTPUT_VALUE_PROMISE),
+                Amount::zero(),
+            )
+            .expect_err("completely zero-value output proof must be rejected");
+
+        // 2. Output proof promising 0 minimum value or promising more than amount must be rejected.
+        crypto
+            .generate_output_proof(&witness_with(100, random_key(), 0), Amount::zero())
+            .expect_err("confidential output with zero minimum_value_promise must be rejected");
+        crypto
+            .generate_output_proof(&witness_with(50, random_key(), 100), Amount::zero())
+            .expect_err("confidential output with minimum_value_promise > amount must be rejected");
+
+        // 3. Completely empty zero-value withdraw proof must be rejected.
+        crypto
+            .generate_withdraw_proof(&[], Amount::zero(), None, Amount::zero(), None, Amount::zero())
+            .expect_err("completely empty zero-value withdraw proof must be rejected");
+
+        // 4. Non-revealed-only withdraw with zero secret excess (reused input mask) must be rejected.
+        let reused_mask = random_key();
+        let out_same_mask = witness_with(100, reused_mask.clone(), MIN_CONFIDENTIAL_OUTPUT_VALUE_PROMISE);
+        crypto
+            .generate_withdraw_proof(
+                &[MaskAndValue::new(100, reused_mask)],
+                Amount::zero(),
+                Some(&out_same_mask),
+                Amount::zero(),
+                None,
+                Amount::zero(),
+            )
+            .expect_err("confidential withdraw with zero secret excess cannot verify on-chain and must be rejected");
+
+        // 5. Duplicate input commitments or identical output/change commitments must be rejected.
+        let dup_input_mask = random_key();
+        let valid_out = witness_with(200, random_key(), MIN_CONFIDENTIAL_OUTPUT_VALUE_PROMISE);
+        crypto
+            .generate_withdraw_proof(
+                &[
+                    MaskAndValue::new(100, dup_input_mask.clone()),
+                    MaskAndValue::new(100, dup_input_mask),
+                ],
+                Amount::zero(),
+                Some(&valid_out),
+                Amount::zero(),
+                None,
+                Amount::zero(),
+            )
+            .expect_err("duplicate confidential input commitments must be rejected");
+
+        let dup_out_mask = random_key();
+        let out_a = witness_with(50, dup_out_mask.clone(), MIN_CONFIDENTIAL_OUTPUT_VALUE_PROMISE);
+        let change_dup = witness_with(50, dup_out_mask, MIN_CONFIDENTIAL_OUTPUT_VALUE_PROMISE);
+        crypto
+            .generate_withdraw_proof(
+                &[MaskAndValue::new(100, random_key())],
+                Amount::zero(),
+                Some(&out_a),
+                Amount::zero(),
+                Some(&change_dup),
+                Amount::zero(),
+            )
+            .expect_err("identical confidential output and change commitments must be rejected");
+
+        // 6. Valid confidential and revealed-only proofs still succeed and pass engine statement validation.
+        let valid_stmt = crypto
+            .generate_output_proof(
+                &witness_with(100, random_key(), MIN_CONFIDENTIAL_OUTPUT_VALUE_PROMISE),
+                Amount::from(25u64),
+            )
+            .unwrap();
+        tari_engine_types::confidential::validate_confidential_statement(&valid_stmt, None).unwrap();
+
+        let revealed_only_stmt = crypto
+            .generate_output_proof(
+                &witness_with(0, random_key(), MIN_CONFIDENTIAL_OUTPUT_VALUE_PROMISE),
+                Amount::from(25u64),
+            )
+            .unwrap();
+        tari_engine_types::confidential::validate_confidential_statement(&revealed_only_stmt, None).unwrap();
+
+        let revealed_only_withdraw = crypto
+            .generate_withdraw_proof(
+                &[],
+                Amount::from(50u64),
+                None,
+                Amount::from(50u64),
+                None,
+                Amount::zero(),
+            )
+            .unwrap();
+        assert!(revealed_only_withdraw.is_revealed_only());
+    }
+}
