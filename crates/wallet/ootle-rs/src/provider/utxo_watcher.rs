@@ -162,47 +162,19 @@ impl StealthUtxoStream {
                 },
             };
 
-            // `EndOfShard` on the wire does not carry the shard number; stamp it from the preceding
-            // `StartOfShard` so each frame is self-describing.
-            let mut current_shard: Option<Shard> = None;
+            let mut envelope = ShardEnvelopeTracker::default();
+            let mut staged_frames = Vec::with_capacity(3);
             loop {
                 match stream.next().await {
                     Some(Ok(payload)) => {
-                        let UtxoUpdatePayload { sos, update, eos } = payload;
-                        if let Some(sos) = sos {
-                            let shard = Shard::from(sos.shard);
-                            current_shard = Some(shard);
-                            yield Ok(StealthUtxoFrame::StartOfShard {
-                                shard,
-                                max_state_version: StateVersion::from(sos.max_state_version),
-                                num_updates: sos.num_updates,
-                                has_more: sos.has_more,
-                                spends_incomplete: sos.spends_incomplete,
-                            });
+                        staged_frames.clear();
+                        let res = envelope.process_payload(payload, &mut staged_frames);
+                        for frame in staged_frames.drain(..) {
+                            yield Ok(frame);
                         }
-                        if let Some(update) = update {
-                            match convert_update(update) {
-                                Ok(frame) => yield Ok(frame),
-                                Err(err) => {
-                                    yield Err(err);
-                                    return;
-                                },
-                            }
-                        }
-                        if let Some(eos) = eos {
-                            // Take the shard so a following `EndOfShard` (or any frame) that is not
-                            // preceded by a fresh `StartOfShard` errors out rather than being
-                            // misattributed to this shard and corrupting its cursor.
-                            let Some(shard) = current_shard.take() else {
-                                yield Err(UtxoWatcherError::DecodeError(
-                                    "EndOfShard received before any StartOfShard".to_string(),
-                                ));
-                                return;
-                            };
-                            yield Ok(StealthUtxoFrame::EndOfShard {
-                                shard,
-                                max_state_version: StateVersion::from(eos.max_state_version),
-                            });
+                        if let Err(err) = res {
+                            yield Err(err);
+                            return;
                         }
                     },
                     Some(Err(err)) => {
@@ -210,10 +182,118 @@ impl StealthUtxoStream {
                         yield Err(UtxoWatcherError::StreamError(err));
                         return;
                     },
-                    None => return,
+                    None => {
+                        if let Err(err) = envelope.finish() {
+                            yield Err(err);
+                        }
+                        return;
+                    },
                 }
             }
         }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ShardEnvelopeTracker {
+    open_shard: Option<OpenShard>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OpenShard {
+    shard: Shard,
+    max_state_version: StateVersion,
+    expected_updates: u32,
+    seen_updates: u32,
+}
+
+impl ShardEnvelopeTracker {
+    /// `EndOfShard` on the wire does not carry the shard number; stamp it from the preceding `StartOfShard` so each
+    /// frame is self-describing, and enforce `StartOfShard` -> `num_updates` updates -> matching `EndOfShard`.
+    fn process_payload(
+        &mut self,
+        payload: UtxoUpdatePayload,
+        out: &mut Vec<StealthUtxoFrame>,
+    ) -> Result<(), UtxoWatcherError> {
+        let UtxoUpdatePayload { sos, update, eos } = payload;
+        if sos.is_none() && update.is_none() && eos.is_none() {
+            return Err(UtxoWatcherError::DecodeError(
+                "Empty UtxoUpdatePayload frame".to_string(),
+            ));
+        }
+        if let Some(sos) = sos {
+            let shard = Shard::from(sos.shard);
+            if let Some(prev) = self.open_shard {
+                return Err(UtxoWatcherError::DecodeError(format!(
+                    "StartOfShard for {shard} received before EndOfShard for {}",
+                    prev.shard
+                )));
+            }
+            let max_state_version = StateVersion::from(sos.max_state_version);
+            self.open_shard = Some(OpenShard {
+                shard,
+                max_state_version,
+                expected_updates: sos.num_updates,
+                seen_updates: 0,
+            });
+            out.push(StealthUtxoFrame::StartOfShard {
+                shard,
+                max_state_version,
+                num_updates: sos.num_updates,
+                has_more: sos.has_more,
+                spends_incomplete: sos.spends_incomplete,
+            });
+        }
+        if let Some(update) = update {
+            let Some(open) = self.open_shard.as_mut() else {
+                return Err(UtxoWatcherError::DecodeError(
+                    "UTXO update received outside of a StartOfShard..EndOfShard envelope".to_string(),
+                ));
+            };
+            if open.seen_updates >= open.expected_updates {
+                return Err(UtxoWatcherError::DecodeError(format!(
+                    "Shard {} delivered more updates than StartOfShard declared ({})",
+                    open.shard, open.expected_updates
+                )));
+            }
+            open.seen_updates += 1;
+            out.push(convert_update(update)?);
+        }
+        if let Some(eos) = eos {
+            let Some(open) = self.open_shard.take() else {
+                return Err(UtxoWatcherError::DecodeError(
+                    "EndOfShard received before any StartOfShard".to_string(),
+                ));
+            };
+            let eos_version = StateVersion::from(eos.max_state_version);
+            if eos_version != open.max_state_version {
+                return Err(UtxoWatcherError::DecodeError(format!(
+                    "EndOfShard max_state_version ({eos_version}) disagrees with StartOfShard ({}) for {}",
+                    open.max_state_version, open.shard
+                )));
+            }
+            if open.seen_updates != open.expected_updates {
+                return Err(UtxoWatcherError::DecodeError(format!(
+                    "EndOfShard for {} received after {} update(s), expected {}",
+                    open.shard, open.seen_updates, open.expected_updates
+                )));
+            }
+            out.push(StealthUtxoFrame::EndOfShard {
+                shard: open.shard,
+                max_state_version: eos_version,
+            });
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), UtxoWatcherError> {
+        if let Some(open) = self.open_shard.take() {
+            return Err(UtxoWatcherError::DecodeError(format!(
+                "UTXO update stream ended before EndOfShard for {} ({}/{} update(s) received)",
+                open.shard, open.seen_updates, open.expected_updates
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -708,5 +788,270 @@ mod tests {
         ]);
         let json = serde_json::to_string(&cursor).unwrap();
         assert_eq!(serde_json::from_str::<ShardCursor>(&json).unwrap(), cursor);
+    }
+
+    mod stream_framing {
+        use std::sync::Arc;
+
+        use axum::{Router, http::header, response::IntoResponse, routing::post};
+        use tari_indexer_client::{
+            prost::Message,
+            protobuf::{EndOfShard, StartOfShard, UtxoUnspent, UtxoUpdatePayload, WalletUtxoUpdate},
+        };
+        use tari_template_lib_types::constants::STEALTH_TARI_RESOURCE_ADDRESS;
+        use tokio::net::TcpListener;
+
+        use super::*;
+
+        async fn spawn_utxo_stream_server(frames: Vec<UtxoUpdatePayload>) -> String {
+            let mut body = Vec::new();
+            for frame in frames {
+                body.extend_from_slice(&frame.encode_length_delimited_to_vec());
+            }
+            let body = Arc::new(body);
+            let router =
+                Router::new().route(
+                    "/utxos/stream",
+                    post({
+                        let body = Arc::clone(&body);
+                        move || {
+                            let body = Arc::clone(&body);
+                            async move {
+                                ([(header::CONTENT_TYPE, "application/x-protobuf")], (*body).clone()).into_response()
+                            }
+                        }
+                    }),
+                );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            url
+        }
+
+        async fn collect_frames(frames: Vec<UtxoUpdatePayload>) -> Vec<Result<StealthUtxoFrame, UtxoWatcherError>> {
+            let url = spawn_utxo_stream_server(frames).await;
+            let client = Arc::new(IndexerRestApiClient::connect(url).unwrap());
+            let request = StealthUtxoWatchRequest {
+                resource_address: STEALTH_TARI_RESOURCE_ADDRESS,
+                from_epoch: Epoch(0),
+                shard_state_versions: vec![(SHARD, v(0))],
+                unspent_only: false,
+                per_shard_limit: 10,
+            };
+            StealthUtxoStream::new(Arc::downgrade(&client), request)
+                .into_stream()
+                .collect()
+                .await
+        }
+
+        fn unspent_update(seed: u8) -> WalletUtxoUpdate {
+            WalletUtxoUpdate::Unspent(UtxoUnspent {
+                tag: u32::from(seed),
+                public_nonce: vec![seed; 32],
+            })
+        }
+
+        #[tokio::test]
+        async fn a_stream_ending_mid_shard_without_end_of_shard_errors() {
+            let results = collect_frames(vec![UtxoUpdatePayload {
+                sos: Some(StartOfShard {
+                    shard: 1,
+                    max_state_version: 10,
+                    num_updates: 1,
+                    has_more: false,
+                    spends_incomplete: false,
+                }),
+                update: Some(unspent_update(7)),
+                eos: None,
+            }])
+            .await;
+
+            assert!(
+                matches!(results.last(), Some(Err(UtxoWatcherError::DecodeError(_)))),
+                "expected mid-shard EOF to error, got {results:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_update_outside_a_shard_envelope_errors() {
+            let before_sos = collect_frames(vec![UtxoUpdatePayload {
+                sos: None,
+                update: Some(unspent_update(1)),
+                eos: None,
+            }])
+            .await;
+            assert!(
+                matches!(before_sos.as_slice(), [Err(UtxoWatcherError::DecodeError(_))]),
+                "expected update before StartOfShard to error, got {before_sos:?}"
+            );
+
+            let after_eos = collect_frames(vec![
+                UtxoUpdatePayload {
+                    sos: Some(StartOfShard {
+                        shard: 1,
+                        max_state_version: 5,
+                        num_updates: 0,
+                        has_more: false,
+                        spends_incomplete: false,
+                    }),
+                    update: None,
+                    eos: Some(EndOfShard { max_state_version: 5 }),
+                },
+                UtxoUpdatePayload {
+                    sos: None,
+                    update: Some(unspent_update(2)),
+                    eos: None,
+                },
+            ])
+            .await;
+            assert!(
+                matches!(after_eos.last(), Some(Err(UtxoWatcherError::DecodeError(_)))),
+                "expected update after EndOfShard to error, got {after_eos:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_second_start_of_shard_before_end_of_shard_errors() {
+            let results = collect_frames(vec![
+                UtxoUpdatePayload {
+                    sos: Some(StartOfShard {
+                        shard: 1,
+                        max_state_version: 10,
+                        num_updates: 0,
+                        has_more: false,
+                        spends_incomplete: false,
+                    }),
+                    update: None,
+                    eos: None,
+                },
+                UtxoUpdatePayload {
+                    sos: Some(StartOfShard {
+                        shard: 2,
+                        max_state_version: 20,
+                        num_updates: 0,
+                        has_more: false,
+                        spends_incomplete: false,
+                    }),
+                    update: None,
+                    eos: Some(EndOfShard { max_state_version: 20 }),
+                },
+            ])
+            .await;
+
+            assert!(
+                matches!(results.last(), Some(Err(UtxoWatcherError::DecodeError(_)))),
+                "expected unclosed shard before next StartOfShard to error, got {results:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn end_of_shard_with_update_count_or_version_mismatch_errors() {
+            // Declared 2 updates, delivered 1 before EndOfShard.
+            let missing_update = collect_frames(vec![UtxoUpdatePayload {
+                sos: Some(StartOfShard {
+                    shard: 1,
+                    max_state_version: 10,
+                    num_updates: 2,
+                    has_more: false,
+                    spends_incomplete: false,
+                }),
+                update: Some(unspent_update(1)),
+                eos: Some(EndOfShard { max_state_version: 10 }),
+            }])
+            .await;
+            assert!(
+                matches!(missing_update.last(), Some(Err(UtxoWatcherError::DecodeError(_)))),
+                "expected missing update before EndOfShard to error, got {missing_update:?}"
+            );
+
+            // Declared 1 update, delivered 2.
+            let extra_update = collect_frames(vec![
+                UtxoUpdatePayload {
+                    sos: Some(StartOfShard {
+                        shard: 1,
+                        max_state_version: 10,
+                        num_updates: 1,
+                        has_more: false,
+                        spends_incomplete: false,
+                    }),
+                    update: Some(unspent_update(1)),
+                    eos: None,
+                },
+                UtxoUpdatePayload {
+                    sos: None,
+                    update: Some(unspent_update(2)),
+                    eos: Some(EndOfShard { max_state_version: 10 }),
+                },
+            ])
+            .await;
+            assert!(
+                matches!(extra_update.last(), Some(Err(UtxoWatcherError::DecodeError(_)))),
+                "expected excess update in shard to error, got {extra_update:?}"
+            );
+
+            // Disagreement between StartOfShard::max_state_version and EndOfShard::max_state_version.
+            let version_mismatch = collect_frames(vec![UtxoUpdatePayload {
+                sos: Some(StartOfShard {
+                    shard: 1,
+                    max_state_version: 10,
+                    num_updates: 0,
+                    has_more: false,
+                    spends_incomplete: false,
+                }),
+                update: None,
+                eos: Some(EndOfShard { max_state_version: 99 }),
+            }])
+            .await;
+            assert!(
+                matches!(version_mismatch.last(), Some(Err(UtxoWatcherError::DecodeError(_)))),
+                "expected max_state_version mismatch to error, got {version_mismatch:?}"
+            );
+
+            // Empty payload frame with none of sos / update / eos set.
+            let empty_payload = collect_frames(vec![UtxoUpdatePayload::default()]).await;
+            assert!(
+                matches!(empty_payload.as_slice(), [Err(UtxoWatcherError::DecodeError(_))]),
+                "expected empty UtxoUpdatePayload to error, got {empty_payload:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn valid_multi_shard_envelopes_stream_cleanly() {
+            let results = collect_frames(vec![
+                // Shard 1: empty pass advancing cursor to v5
+                UtxoUpdatePayload {
+                    sos: Some(StartOfShard {
+                        shard: 1,
+                        max_state_version: 5,
+                        num_updates: 0,
+                        has_more: false,
+                        spends_incomplete: false,
+                    }),
+                    update: None,
+                    eos: Some(EndOfShard { max_state_version: 5 }),
+                },
+                // Shard 2: 2 updates across 2 payloads
+                UtxoUpdatePayload {
+                    sos: Some(StartOfShard {
+                        shard: 2,
+                        max_state_version: 12,
+                        num_updates: 2,
+                        has_more: true,
+                        spends_incomplete: false,
+                    }),
+                    update: Some(unspent_update(3)),
+                    eos: None,
+                },
+                UtxoUpdatePayload {
+                    sos: None,
+                    update: Some(unspent_update(4)),
+                    eos: Some(EndOfShard { max_state_version: 12 }),
+                },
+            ])
+            .await;
+
+            assert_eq!(results.len(), 6);
+            assert!(results.iter().all(Result::is_ok), "expected all frames ok: {results:?}");
+        }
     }
 }

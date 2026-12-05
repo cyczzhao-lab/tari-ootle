@@ -59,6 +59,8 @@ pub enum EventWatcherError {
     ParseError(#[from] serde_json::Error),
     #[error("The indexer served a transaction event that does not decode: {0}")]
     UndecodableEvent(tari_bor::BorError),
+    #[error("The indexer served a transaction event with an invalid SSE id: {details}")]
+    InvalidEventId { details: String },
     /// The provider was switched to another indexer. Event ids are assigned by each indexer, so the last id
     /// received cannot resume on the new one; open a new stream and choose its starting point afresh.
     #[error(
@@ -93,6 +95,7 @@ impl TransactionEventStream {
             };
 
             let mut endpoint_changes = client.subscribe_endpoint_changes();
+            let mut min_exclusive_id = self.filter.after_id;
             let req = self.filter.into_request();
             let mut events = match client.sse_transaction_events(req).await {
                 Ok(stream) => stream,
@@ -115,6 +118,14 @@ impl TransactionEventStream {
                     Some(Ok(evt)) => {
                         match evt.try_parse_event::<StreamedTransactionEvent>() {
                             Ok(streamed) => {
+                                let id = match parse_sse_event_id(evt.last_event_id.as_deref(), min_exclusive_id) {
+                                    Ok(id) => id,
+                                    Err(err) => {
+                                        error!(%err, "Invalid SSE id on transaction event");
+                                        yield Err(err);
+                                        return;
+                                    },
+                                };
                                 let event = match streamed.event.decode() {
                                     Ok(event) => event,
                                     Err(err) => {
@@ -123,9 +134,7 @@ impl TransactionEventStream {
                                         return;
                                     },
                                 };
-                                // The event ID is transmitted via the SSE `id:` field,
-                                // not in the JSON payload.
-                                let id = evt.last_event_id.as_deref().and_then(|id| id.parse().ok()).unwrap_or_default();
+                                min_exclusive_id = Some(id);
                                 yield Ok(TransactionEvent {
                                     id,
                                     transaction_id: streamed.transaction_id,
@@ -152,6 +161,36 @@ impl TransactionEventStream {
             }
         }
     }
+}
+
+/// Validates the SSE `id:` field carried on a streamed transaction event.
+///
+/// The indexer assigns positive, strictly ascending SQLite row IDs and transmits them via SSE `id:`. Because
+/// [`SseEventStream`](tari_indexer_client::sse::SseEventStream) retains `last_event_id` across frames when a later
+/// frame omits `id:`, requiring `id > prev` rejects missing, non-integer, non-positive, and non-advancing IDs before
+/// they can corrupt a caller's `after_id` resume cursor.
+fn parse_sse_event_id(raw_id: Option<&str>, min_exclusive_id: Option<i64>) -> Result<i64, EventWatcherError> {
+    let Some(raw) = raw_id else {
+        return Err(EventWatcherError::InvalidEventId {
+            details: "missing SSE id field".to_string(),
+        });
+    };
+    let id = raw.parse::<i64>().map_err(|err| EventWatcherError::InvalidEventId {
+        details: format!("failed to parse SSE id {raw:?} as i64: {err}"),
+    })?;
+    if id <= 0 {
+        return Err(EventWatcherError::InvalidEventId {
+            details: format!("SSE event id must be positive, got {id}"),
+        });
+    }
+    if let Some(prev) = min_exclusive_id &&
+        id <= prev
+    {
+        return Err(EventWatcherError::InvalidEventId {
+            details: format!("SSE event id {id} did not advance past {prev}"),
+        });
+    }
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -222,6 +261,101 @@ mod tests {
         assert!(
             matches!(&err, EventWatcherError::EndpointChanged { new_endpoint } if new_endpoint.as_str() == url_b),
             "unexpected error: {err}"
+        );
+        assert!(stream.next().await.is_none());
+    }
+
+    fn encoded_event_json() -> (Event, String) {
+        let event = Event::new(
+            None,
+            TemplateAddress::default(),
+            "std.vault.deposit".to_string(),
+            Metadata::from_iter([("amount", "100".to_string())]),
+        );
+        let data = serde_json::to_string(&StreamedTransactionEvent {
+            transaction_id: TransactionId::new([1; 32]),
+            event: Encoded::encode(&event).unwrap(),
+        })
+        .unwrap();
+        (event, data)
+    }
+
+    #[tokio::test]
+    async fn an_event_without_or_with_an_invalid_sse_id_is_rejected() {
+        let (event, data) = encoded_event_json();
+        let bad_frames = [
+            format!("event: {}\ndata: {data}\n\n", event.topic()),
+            format!("event: {}\nid: not-a-number\ndata: {data}\n\n", event.topic()),
+            format!("event: {}\nid: 0\ndata: {data}\n\n", event.topic()),
+            format!("event: {}\nid: -4\ndata: {data}\n\n", event.topic()),
+        ];
+
+        for frame in bad_frames {
+            let (url, _) = spawn_sse_server_sending(Some(frame.clone())).await;
+            let client = Arc::new(IndexerRestApiClient::connect(url).unwrap());
+            let stream =
+                TransactionEventStream::new(Arc::downgrade(&client), TransactionEventFilter::default()).into_stream();
+            pin_mut!(stream);
+            let item = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("stream timed out")
+                .expect("stream ended without an item");
+            assert!(
+                matches!(item, Err(EventWatcherError::InvalidEventId { .. })),
+                "expected invalid SSE id frame {frame:?} to be rejected, got {item:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_or_non_advancing_sse_id_is_rejected() {
+        let (event, data) = encoded_event_json();
+        // Second event omits `id:`, so SSE keeps `last_event_id = "7"` from the first event.
+        let missing_second_id = format!(
+            "event: {topic}\nid: 7\ndata: {data}\n\nevent: {topic}\ndata: {data}\n\n",
+            topic = event.topic()
+        );
+        let (url, _) = spawn_sse_server_sending(Some(missing_second_id)).await;
+        let client = Arc::new(IndexerRestApiClient::connect(url).unwrap());
+        let stream =
+            TransactionEventStream::new(Arc::downgrade(&client), TransactionEventFilter::default()).into_stream();
+        pin_mut!(stream);
+
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id, 7);
+
+        let second = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(second, Err(EventWatcherError::InvalidEventId { .. })),
+            "expected second SSE event without fresh id to be rejected, got {second:?}"
+        );
+        assert!(stream.next().await.is_none());
+
+        // Event id at or below `after_id` violates exclusive resume semantics.
+        let stale_replay = format!("event: {}\nid: 10\ndata: {data}\n\n", event.topic());
+        let (url, _) = spawn_sse_server_sending(Some(stale_replay)).await;
+        let client = Arc::new(IndexerRestApiClient::connect(url).unwrap());
+        let filter = TransactionEventFilter {
+            after_id: Some(10),
+            ..Default::default()
+        };
+        let stream = TransactionEventStream::new(Arc::downgrade(&client), filter).into_stream();
+        pin_mut!(stream);
+
+        let replayed = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(replayed, Err(EventWatcherError::InvalidEventId { .. })),
+            "expected event id <= after_id to be rejected, got {replayed:?}"
         );
         assert!(stream.next().await.is_none());
     }

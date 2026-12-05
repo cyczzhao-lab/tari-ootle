@@ -122,8 +122,9 @@ impl SignatureRequirements {
     /// sealing input is not the first one.
     pub fn stealth_seal_with(
         seal_signer: StealthSignerRequirement,
-        authorizers: IndexSet<StealthSignerRequirement>,
+        mut authorizers: IndexSet<StealthSignerRequirement>,
     ) -> Self {
+        authorizers.shift_remove(&seal_signer);
         Self {
             seal: SealSource::StealthInput(seal_signer),
             authorizers,
@@ -154,7 +155,7 @@ impl SignatureRequirements {
         // A sealing input's seal signature is its own authorization, so it must not also be asked
         // for one.
         if let SealSource::StealthInput(seal_signer) = &seal {
-            authorizers.swap_remove(seal_signer);
+            authorizers.shift_remove(seal_signer);
         }
         Self { seal, authorizers }
     }
@@ -280,8 +281,11 @@ pub struct ResolvedStealthTransferSpec {
 
 impl ResolvedStealthTransferSpec {
     pub fn total_output_amount(&self) -> Amount {
-        let stealth_output_total: Amount = self.outputs.iter().map(|o| Amount::from(o.amount.get())).sum();
-        stealth_output_total + self.revealed_output.map_or(Amount::ZERO, |r| r.amount)
+        let stealth_output_total = self
+            .outputs
+            .iter()
+            .fold(Amount::ZERO, |acc, o| acc.saturating_add(Amount::from(o.amount.get())));
+        stealth_output_total.saturating_add(self.revealed_output.map_or(Amount::ZERO, |r| r.amount))
     }
 
     /// Whether the transfer needs a balance proof. A transfer with no stealth inputs and no stealth
@@ -367,6 +371,20 @@ mod tests {
             assert_eq!(spec.authorizers().collect::<Vec<_>>(), vec![
                 &signer_from_seed(1),
                 &signer_from_seed(3)
+            ]);
+        }
+
+        /// Passing the full signer set to `stealth_seal_with` must still exclude `seal_signer` from
+        /// `authorizers` while preserving the relative order of the remaining signers.
+        #[test]
+        fn stealth_seal_with_removes_the_seal_signer_if_present_in_authorizers() {
+            let spec = SignatureRequirements::stealth_seal_with(signer_from_seed(2), signers([1, 2, 3, 4]));
+
+            assert_eq!(spec.seal(), &SealSource::StealthInput(signer_from_seed(2)));
+            assert_eq!(spec.authorizers().collect::<Vec<_>>(), vec![
+                &signer_from_seed(1),
+                &signer_from_seed(3),
+                &signer_from_seed(4),
             ]);
         }
 
@@ -470,5 +488,38 @@ mod tests {
             assert_eq!(merged.seal(), &SealSource::StealthInput(signer_from_seed(1)));
             assert_eq!(merged.authorizers().len(), 0);
         }
+
+        #[test]
+        fn merging_preserves_authorizer_order_when_deduplicating_the_seal_signer() {
+            let fee = SignatureRequirements::stealth_seal(signers([1, 2, 3]));
+            let transfer = SignatureRequirements::stealth_seal(signers([1, 4, 5]));
+
+            let merged = fee.merge(transfer);
+            assert_eq!(merged.seal(), &SealSource::StealthInput(signer_from_seed(1)));
+            assert_eq!(merged.authorizers().cloned().collect::<Vec<_>>(), vec![
+                signer_from_seed(2),
+                signer_from_seed(3),
+                signer_from_seed(4),
+                signer_from_seed(5),
+            ]);
+        }
+    }
+
+    #[test]
+    fn total_output_amount_saturates_instead_of_panicking_on_overflow() {
+        use tari_template_lib_types::constants::TARI_TOKEN;
+
+        let recipient = signer_from_seed(9).signer().clone();
+        let spec = ResolvedStealthTransferSpec {
+            inputs: vec![],
+            revealed_input_amount: Amount::ZERO,
+            outputs: vec![Output::new(recipient.clone(), TARI_TOKEN, NonZeroU64::new(10).unwrap())],
+            revealed_output: Some(RevealedOutput {
+                amount: Amount::MAX,
+                receiver: *recipient.account_public_key(),
+            }),
+        };
+
+        assert_eq!(spec.total_output_amount(), Amount::MAX);
     }
 }

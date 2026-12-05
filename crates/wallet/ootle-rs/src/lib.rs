@@ -17,12 +17,14 @@
 //!
 //! ```rust,no_run
 //! use ootle_rs::{
+//!     Epoch,
+//!     Network,
+//!     TransactionRequest,
 //!     address,
-//!     builtin_templates::{account::IAccount, faucet::IFaucet},
+//!     builtin_templates::{UnsignedTransactionBuilder, account::IAccount, faucet::IFaucet},
 //!     key_provider::PrivateKeyProvider,
-//!     provider::ProviderBuilder,
+//!     provider::{ProviderBuilder, WalletProvider},
 //!     wallet::OotleWallet,
-//!     Epoch, Network, TransactionRequest,
 //! };
 //! use tari_template_lib_types::constants::TARI_TOKEN;
 //!
@@ -34,7 +36,7 @@
 //! let wallet = OotleWallet::from(signer);
 //!
 //! // 2. Connect to the indexer
-//! let provider = ProviderBuilder::new()
+//! let mut provider = ProviderBuilder::new()
 //!     .wallet(wallet)
 //!     .connect("http://127.0.0.1:12500")
 //!     .await?;
@@ -45,8 +47,8 @@
 //!
 //! // 3. Fund our account from the faucet
 //! let faucet_tx = IFaucet::new(&provider, max_epoch)
+//!     .take_faucet_funds()
 //!     .pay_fee(1000u64)
-//!     .take_free_coins(500_000_000u64)
 //!     .prepare()
 //!     .await?;
 //!

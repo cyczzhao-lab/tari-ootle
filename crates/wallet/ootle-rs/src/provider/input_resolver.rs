@@ -6,8 +6,10 @@ use std::{
     sync::Arc,
 };
 
+use indexmap::IndexSet;
 use tari_ootle_common_types::{
     InputDeclaration,
+    declare_input,
     engine_types::{
         indexed_value::IndexedValueError,
         substate::{SubstateId, SubstateValue},
@@ -62,7 +64,8 @@ impl TransactionInputResolver {
     ) -> Result<(), TransactionInputResolverError> {
         let mut wants = want_list.iter().map(|i| (i, false)).collect::<HashMap<_, _>>();
 
-        let mut substates_to_cache = Vec::new();
+        let mut staged_inputs = IndexSet::new();
+        let mut substates_to_cache = IndexSet::new();
         let mut num_unsatisfied = want_list.len();
         loop {
             for (want, is_satisfied) in &mut wants {
@@ -70,7 +73,7 @@ impl TransactionInputResolver {
                     continue;
                 }
 
-                if self.resolve_want_input(want, tx_mut, &mut substates_to_cache)? {
+                if self.resolve_want_input(want, &mut staged_inputs, &mut substates_to_cache)? {
                     *is_satisfied = true;
                     num_unsatisfied -= 1;
                 }
@@ -85,14 +88,18 @@ impl TransactionInputResolver {
             self.cache_substates(&mut substates_to_cache).await?;
         }
 
+        for input in staged_inputs {
+            tx_mut.add_input(input);
+        }
+
         Ok(())
     }
 
     fn resolve_want_input(
         &mut self,
         want: &WantInput,
-        tx_mut: &mut UnsignedTransaction,
-        substates_to_cache: &mut Vec<SubstateId>,
+        staged_inputs: &mut IndexSet<InputDeclaration>,
+        substates_to_cache: &mut IndexSet<SubstateId>,
     ) -> Result<bool, TransactionInputResolverError> {
         match want {
             WantInput::VaultForResource {
@@ -100,25 +107,25 @@ impl TransactionInputResolver {
                 resource_address,
                 required,
             } => self.resolve_vault_for_resource(
-                tx_mut,
+                staged_inputs,
                 substates_to_cache,
                 component_address,
                 resource_address,
                 *required,
             ),
             WantInput::SpecificSubstate { substate_id, required } => {
-                self.resolve_specific_substate(tx_mut, substates_to_cache, substate_id, *required)
+                self.resolve_specific_substate(staged_inputs, substates_to_cache, substate_id, *required)
             },
             WantInput::AllComponentVaults { component_address } => {
-                self.resolve_all_component_vaults(tx_mut, substates_to_cache, component_address)
+                self.resolve_all_component_vaults(staged_inputs, substates_to_cache, component_address)
             },
         }
     }
 
     fn resolve_specific_substate(
         &mut self,
-        tx_mut: &mut UnsignedTransaction,
-        substates_to_cache: &mut Vec<SubstateId>,
+        staged_inputs: &mut IndexSet<InputDeclaration>,
+        substates_to_cache: &mut IndexSet<SubstateId>,
         substate_id: &SubstateId,
         required: bool,
     ) -> Result<bool, TransactionInputResolverError> {
@@ -127,13 +134,13 @@ impl TransactionInputResolver {
         // in this case anyway, so this saves queries to the indexer (and VNs) in that case. This may be an
         // incorrect trade-off.
         if required {
-            tx_mut.add_input(InputDeclaration::write(substate_id.clone()));
+            declare_input(staged_inputs, InputDeclaration::write(substate_id.clone()));
             return Ok(true);
         }
 
         match self.cache.get(substate_id) {
             Some(Some(_)) => {
-                tx_mut.add_input(InputDeclaration::write(substate_id.clone()));
+                declare_input(staged_inputs, InputDeclaration::write(substate_id.clone()));
                 Ok(true)
             },
             Some(None) => Ok(true),
@@ -143,7 +150,7 @@ impl TransactionInputResolver {
                     "Will try to cache substate {} to satisfy SubstateIfExists",
                     substate_id
                 );
-                substates_to_cache.push(substate_id.clone());
+                substates_to_cache.insert(substate_id.clone());
                 Ok(false)
             },
         }
@@ -151,8 +158,8 @@ impl TransactionInputResolver {
 
     fn resolve_vault_for_resource(
         &mut self,
-        tx_mut: &mut UnsignedTransaction,
-        substates_to_cache: &mut Vec<SubstateId>,
+        staged_inputs: &mut IndexSet<InputDeclaration>,
+        substates_to_cache: &mut IndexSet<SubstateId>,
         component_address: &ComponentAddress,
         resource_address: &ResourceAddress,
         required: bool,
@@ -208,7 +215,7 @@ impl TransactionInputResolver {
                                 vault_id,
                                 resource_address
                             );
-                            substates_to_cache.push(vault_id);
+                            substates_to_cache.insert(vault_id);
                         },
                     }
                 }
@@ -228,10 +235,10 @@ impl TransactionInputResolver {
                         }
                     } else {
                         for vault_id in matching_vaults {
-                            tx_mut.add_input(InputDeclaration::write(vault_id));
+                            declare_input(staged_inputs, InputDeclaration::write(vault_id));
                         }
                         if *resource_address != TARI_TOKEN {
-                            tx_mut.add_input(InputDeclaration::read(*resource_address));
+                            declare_input(staged_inputs, InputDeclaration::read(*resource_address));
                         }
                     }
                     is_satisfied = true;
@@ -261,7 +268,7 @@ impl TransactionInputResolver {
                     component_address,
                     resource_address
                 );
-                substates_to_cache.push(SubstateId::Component(*component_address));
+                substates_to_cache.insert(SubstateId::Component(*component_address));
             },
         }
         Ok(is_satisfied)
@@ -269,8 +276,8 @@ impl TransactionInputResolver {
 
     fn resolve_all_component_vaults(
         &mut self,
-        tx_mut: &mut UnsignedTransaction,
-        substates_to_cache: &mut Vec<SubstateId>,
+        staged_inputs: &mut IndexSet<InputDeclaration>,
+        substates_to_cache: &mut IndexSet<SubstateId>,
         component_address: &ComponentAddress,
     ) -> Result<bool, TransactionInputResolverError> {
         let component_substate_id = SubstateId::Component(*component_address);
@@ -289,6 +296,7 @@ impl TransactionInputResolver {
                 );
 
                 let mut all_cached = true;
+                let mut discovered = Vec::new();
                 for vault_id in vault_ids {
                     match self.cache.get(&vault_id) {
                         Some(Some(vault)) => {
@@ -298,10 +306,7 @@ impl TransactionInputResolver {
                                     found: SubstateType::from(vault),
                                 }
                             })?;
-                            tx_mut.add_input(InputDeclaration::write(vault_id));
-                            if *vault.resource_address() != TARI_TOKEN {
-                                tx_mut.add_input(InputDeclaration::write(*vault.resource_address()));
-                            }
+                            discovered.push((vault_id, *vault.resource_address()));
                         },
                         Some(None) => {
                             // The vault ID came from the component's state but the indexer
@@ -321,8 +326,18 @@ impl TransactionInputResolver {
                                 "Will try to cache vault substate {} for AllComponentVaults discovery",
                                 vault_id,
                             );
-                            substates_to_cache.push(vault_id);
+                            substates_to_cache.insert(vault_id);
                         },
+                    }
+                }
+
+                if all_cached {
+                    declare_input(staged_inputs, InputDeclaration::write(component_substate_id));
+                    for (vault_id, resource_address) in discovered {
+                        declare_input(staged_inputs, InputDeclaration::write(vault_id));
+                        if resource_address != TARI_TOKEN {
+                            declare_input(staged_inputs, InputDeclaration::write(resource_address));
+                        }
                     }
                 }
 
@@ -342,7 +357,7 @@ impl TransactionInputResolver {
                     "Will try to cache component substate {} for AllComponentVaults discovery",
                     component_address,
                 );
-                substates_to_cache.push(component_substate_id);
+                substates_to_cache.insert(component_substate_id);
                 Ok(false)
             },
         }
@@ -350,9 +365,10 @@ impl TransactionInputResolver {
 
     async fn cache_substates(
         &mut self,
-        substates_to_cache: &mut Vec<SubstateId>,
+        substates_to_cache: &mut IndexSet<SubstateId>,
     ) -> Result<(), TransactionInputResolverError> {
-        let substates = self.verifier.fetch_substates(substates_to_cache).await?;
+        let requested: Vec<SubstateId> = substates_to_cache.drain(..).collect();
+        let substates = self.verifier.fetch_substates(&requested).await?;
 
         self.cache.extend(
             substates
@@ -360,14 +376,195 @@ impl TransactionInputResolver {
                 .map(|(id, substate)| (id, Some(substate.into_substate_value()))),
         );
         // Add any not found substates to the cache as None (not found)
-        for id in substates_to_cache.iter() {
-            if !self.cache.contains_key(id) {
-                self.cache.insert(id.clone(), None);
-            }
+        for id in requested {
+            self.cache.entry(id).or_insert(None);
         }
 
-        substates_to_cache.clear();
-
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_ootle_common_types::{
+        Epoch,
+        SubstateVersion,
+        engine_types::{
+            component::{Component, ComponentBody, ComponentHeader},
+            resource_container::ResourceContainer,
+            vault::Vault,
+        },
+    };
+    use tari_ootle_light_client::test_fixtures::{NETWORK, ValidatorSetFixture};
+    use tari_ootle_transaction::Transaction;
+    use tari_template_lib_types::{ObjectKey, SubstateOwnerRule, VaultId, access_rules::ComponentAccessRules};
+
+    use super::*;
+    use crate::provider::{IndexerTrust, test_indexer::TestIndexer};
+
+    const VERSION: SubstateVersion = SubstateVersion::new(1);
+
+    fn account_component(vaults: &[VaultId]) -> SubstateValue {
+        Component {
+            header: ComponentHeader {
+                template_address: tari_template_builtin::ACCOUNT_TEMPLATE_ADDRESS,
+                owner_rule: SubstateOwnerRule::None,
+                access_rules: ComponentAccessRules::new(),
+                entity_id: Default::default(),
+                upgrade_rule: Default::default(),
+                rules_updater: None,
+            },
+            body: ComponentBody::from_cbor_value(tari_bor::to_value(&vaults).unwrap()),
+        }
+        .into()
+    }
+
+    fn fungible_vault(resource: ResourceAddress, amount: u64) -> SubstateValue {
+        Vault::new(ResourceContainer::public_fungible(resource, amount)).into()
+    }
+
+    #[tokio::test]
+    async fn overlapping_component_wants_fetch_each_unique_substate_once() {
+        let sets = (1..=2).map(ValidatorSetFixture::new).collect::<Vec<_>>();
+        let indexer = TestIndexer::spawn(&sets, 0).await;
+        let provider = indexer.provider(IndexerTrust::Trust);
+
+        let account = ComponentAddress::new(ObjectKey::from_array([0x22; ObjectKey::LENGTH]));
+        let custom_resource = ResourceAddress::new(ObjectKey::from_array([0x77; ObjectKey::LENGTH]));
+        let tari_vault = VaultId::new(ObjectKey::from_array([0x33; ObjectKey::LENGTH]));
+        let custom_vault = VaultId::new(ObjectKey::from_array([0x44; ObjectKey::LENGTH]));
+
+        indexer.serve_substate(
+            account.into(),
+            VERSION,
+            account_component(&[tari_vault, custom_vault]),
+            None,
+        );
+        indexer.serve_substate(tari_vault.into(), VERSION, fungible_vault(TARI_TOKEN, 1_000), None);
+        indexer.serve_substate(custom_vault.into(), VERSION, fungible_vault(custom_resource, 500), None);
+
+        let wants = HashSet::from([
+            WantInput::SpecificSubstate {
+                substate_id: account.into(),
+                required: false,
+            },
+            WantInput::VaultForResource {
+                component_address: account,
+                resource_address: TARI_TOKEN,
+                required: true,
+            },
+            WantInput::VaultForResource {
+                component_address: account,
+                resource_address: custom_resource,
+                required: true,
+            },
+        ]);
+
+        let mut tx = Transaction::builder(NETWORK, Epoch(5)).build_unsigned();
+        TransactionInputResolver::new(provider.verifier().clone())
+            .resolve_inputs(&mut tx, &wants)
+            .await
+            .unwrap();
+
+        // Pass 1 must fetch `account` once (not 3 times); pass 2 fetches the two distinct vaults.
+        assert_eq!(indexer.fetch_sizes(), vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn failed_resolution_leaves_unsigned_transaction_inputs_unchanged() {
+        let sets = (1..=2).map(ValidatorSetFixture::new).collect::<Vec<_>>();
+        let indexer = TestIndexer::spawn(&sets, 0).await;
+        let provider = indexer.provider(IndexerTrust::Trust);
+
+        let component = ComponentAddress::new(ObjectKey::from_array([0x25; ObjectKey::LENGTH]));
+        let cached_vault = VaultId::new(ObjectKey::from_array([0x35; ObjectKey::LENGTH]));
+        let withheld_vault = VaultId::new(ObjectKey::from_array([0x45; ObjectKey::LENGTH]));
+        let existing_substate =
+            SubstateId::Component(ComponentAddress::new(ObjectKey::from_array([0x99; ObjectKey::LENGTH])));
+
+        indexer.serve_substate(
+            component.into(),
+            VERSION,
+            account_component(&[cached_vault, withheld_vault]),
+            None,
+        );
+        indexer.serve_substate(cached_vault.into(), VERSION, fungible_vault(TARI_TOKEN, 100), None);
+
+        let wants = HashSet::from([
+            WantInput::SpecificSubstate {
+                substate_id: existing_substate.clone(),
+                required: true,
+            },
+            WantInput::SpecificSubstate {
+                substate_id: cached_vault.into(),
+                required: false,
+            },
+            WantInput::AllComponentVaults {
+                component_address: component,
+            },
+        ]);
+
+        let mut tx = Transaction::builder(NETWORK, Epoch(5)).build_unsigned();
+        let before_inputs = tx.inputs().clone();
+        let err = TransactionInputResolver::new(provider.verifier().clone())
+            .resolve_inputs(&mut tx, &wants)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            TransactionInputResolverError::RequiredSubstateNotFound { .. }
+        ));
+        assert_eq!(
+            tx.inputs(),
+            &before_inputs,
+            "a failed resolution must not leave partial inputs on the transaction"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_component_vaults_declares_component_vaults_and_non_tari_resources() {
+        let sets = (1..=2).map(ValidatorSetFixture::new).collect::<Vec<_>>();
+        let indexer = TestIndexer::spawn(&sets, 0).await;
+        let provider = indexer.provider(IndexerTrust::Trust);
+
+        let component = ComponentAddress::new(ObjectKey::from_array([0x26; ObjectKey::LENGTH]));
+        let custom_resource = ResourceAddress::new(ObjectKey::from_array([0x76; ObjectKey::LENGTH]));
+        let tari_vault = VaultId::new(ObjectKey::from_array([0x36; ObjectKey::LENGTH]));
+        let custom_vault = VaultId::new(ObjectKey::from_array([0x46; ObjectKey::LENGTH]));
+
+        indexer.serve_substate(
+            component.into(),
+            VERSION,
+            account_component(&[tari_vault, custom_vault]),
+            None,
+        );
+        indexer.serve_substate(tari_vault.into(), VERSION, fungible_vault(TARI_TOKEN, 100), None);
+        indexer.serve_substate(custom_vault.into(), VERSION, fungible_vault(custom_resource, 250), None);
+
+        let wants = HashSet::from([WantInput::AllComponentVaults {
+            component_address: component,
+        }]);
+
+        let mut tx = Transaction::builder(NETWORK, Epoch(5)).build_unsigned();
+        TransactionInputResolver::new(provider.verifier().clone())
+            .resolve_inputs(&mut tx, &wants)
+            .await
+            .unwrap();
+
+        assert!(tx.inputs().contains(&InputDeclaration::write(component)));
+        assert!(
+            tx.inputs()
+                .contains(&InputDeclaration::write(SubstateId::Vault(tari_vault)))
+        );
+        assert!(
+            tx.inputs()
+                .contains(&InputDeclaration::write(SubstateId::Vault(custom_vault)))
+        );
+        assert!(tx.inputs().contains(&InputDeclaration::write(custom_resource)));
+        assert!(
+            !tx.inputs()
+                .iter()
+                .any(|i| *i.substate_id() == SubstateId::Resource(TARI_TOKEN))
+        );
     }
 }

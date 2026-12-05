@@ -212,6 +212,7 @@ where
         let (public_key, signature) = self
             .stream(SignMode::AddSigner, Some(nonce_bytes(public_nonce)), segments)
             .await?;
+        verified_stealth_authorizer(&public_key, context.authorizers())?;
         verified_authorization(TransactionSignature::new(public_key, signature), context, unsigned)
     }
 
@@ -258,6 +259,19 @@ fn verified_account_key(
         return Err(SignerError::other(format!(
             "the Ledger device signed with public key {returned_key}, which does not match this signer's account key \
              {expected_key}"
+        )));
+    }
+    Ok(())
+}
+
+fn verified_stealth_authorizer(
+    returned_key: &RistrettoPublicKeyBytes,
+    authorizers: &tari_ootle_transaction::AuthorizerSet,
+) -> signer::Result<()> {
+    if !authorizers.contains(returned_key) {
+        return Err(SignerError::other(format!(
+            "the Ledger device signed with stealth public key {returned_key}, which is not in the transaction's \
+             authorizer set"
         )));
     }
     Ok(())
@@ -437,5 +451,67 @@ mod tests {
         .unwrap();
         assert!(verified_account_key(&pk_a, &pk_a).is_ok());
         assert!(verified_account_key(&pk_b, &pk_a).is_err());
+    }
+
+    #[tokio::test]
+    async fn stealth_authorization_with_key_outside_authorizer_set_is_rejected() {
+        use ootle_byte_type::ToByteType;
+        use ootle_ledger_common::{Instruction as LedgerInstruction, arg_types::FrameKind};
+
+        struct RogueStealthDevice {
+            rogue_pk: RistrettoPublicKeyBytes,
+            signature: Sr25519SignatureBytes,
+        }
+
+        #[transport_async_trait]
+        impl Exchange for RogueStealthDevice {
+            type AnswerType = Vec<u8>;
+            type Error = std::io::Error;
+
+            async fn exchange<I>(&self, command: &APDUCommand<I>) -> Result<APDUAnswer<Self::AnswerType>, Self::Error>
+            where I: core::ops::Deref<Target = [u8]> + Send + Sync {
+                assert_eq!(command.ins, LedgerInstruction::SignTransaction as u8);
+                if command.p2 == FrameKind::Finalize as u8 {
+                    let mut out = Vec::with_capacity(98);
+                    out.extend_from_slice(self.rogue_pk.as_bytes());
+                    out.extend_from_slice(self.signature.as_bytes());
+                    out.extend_from_slice(&[0x90, 0x00]);
+                    Ok(APDUAnswer::from_answer(out).unwrap())
+                } else {
+                    Ok(APDUAnswer::from_answer(vec![0x90, 0x00]).unwrap())
+                }
+            }
+        }
+
+        let mut rng = rand::rng();
+        let expected_secret = RistrettoSecretKey::random(&mut rng);
+        let expected_pk = RistrettoPublicKey::from_secret_key(&expected_secret).to_byte_type();
+        let rogue_secret = RistrettoSecretKey::random(&mut rng);
+        let rogue_pk = RistrettoPublicKey::from_secret_key(&rogue_secret).to_byte_type();
+        let seal_signer = RistrettoPublicKey::from_secret_key(&RistrettoSecretKey::random(&mut rng)).to_byte_type();
+        let nonce = RistrettoPublicKey::from_secret_key(&RistrettoSecretKey::random(&mut rng));
+
+        let tx = TransactionBuilderEntry::builder(Network::LocalNet, Epoch(1)).build_unsigned();
+        let authorizers: tari_ootle_transaction::AuthorizerSet = [expected_pk].into_iter().collect();
+        let context = AuthorizationContext::new(&seal_signer, &authorizers);
+        let message = TransactionSignature::create_message(context, tx.body());
+        let rogue_auth = crate::transaction::adaptor::sign_authorization(&rogue_secret, &message);
+
+        let address = OotleAddress::new(Network::LocalNet, expected_pk, expected_pk);
+        let signer = LedgerSigner::with_address(
+            LedgerClient::new(RogueStealthDevice {
+                rogue_pk,
+                signature: *rogue_auth.signature().signature(),
+            }),
+            address,
+            0,
+            0,
+        );
+
+        let err = signer
+            .sign_authorization_with_stealth(&nonce, context, &tx)
+            .await
+            .expect_err("stealth authorization signed by a key outside context.authorizers() must be rejected");
+        assert!(err.to_string().contains("authorizer"), "unexpected error: {err}");
     }
 }
